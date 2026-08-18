@@ -1,0 +1,564 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { api } from "./lib/api";
+import { neuralAvailable, neuralTranslate } from "./lib/neural";
+import type { AppInfo, EntryDetail, HistoryItem, PackInfo, SearchHit, Tab, TranslateSegment } from "./lib/types";
+import InkPad from "./components/InkPad";
+import "./index.css";
+
+function applyTheme(theme: string) {
+  const root = document.documentElement;
+  root.classList.remove("theme-light", "theme-dark");
+  if (theme === "light") root.classList.add("theme-light");
+  if (theme === "dark") root.classList.add("theme-dark");
+}
+
+function App() {
+  const [tab, setTab] = useState<Tab>("search");
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<SearchHit[]>([]);
+  const [entry, setEntry] = useState<EntryDetail | null>(null);
+  const [ink, setInk] = useState(false);
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [favorites, setFavorites] = useState<SearchHit[]>([]);
+  const [packs, setPacks] = useState<PackInfo[]>([]);
+  const [status, setStatus] = useState<string | null>(null);
+  const [src, setSrc] = useState("");
+  const [dst, setDst] = useState("");
+  const [neuralText, setNeuralText] = useState("");
+  const [segments, setSegments] = useState<TranslateSegment[]>([]);
+  const [dir, setDir] = useState<"zh-vi" | "vi-zh">("zh-vi");
+  const [note, setNote] = useState("");
+  const [script, setScript] = useState<"hans" | "hant">("hans");
+  const [theme, setTheme] = useState("system");
+  const [info, setInfo] = useState<AppInfo | null>(null);
+  const [hasNeural, setHasNeural] = useState(false);
+  const [neuralBusy, setNeuralBusy] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const timer = useRef<number | null>(null);
+
+  const loadSide = useCallback(async () => {
+    try {
+      setHistory(await api.history());
+      setFavorites(await api.favorites());
+      setPacks(await api.packs());
+      setInfo(await api.appInfo());
+      const s = await api.settings();
+      if (s.script === "hant" || s.script === "hans") setScript(s.script);
+      if (s.theme) {
+        setTheme(s.theme);
+        applyTheme(s.theme);
+      }
+    } catch {
+      /* first paint */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSide();
+    void neuralAvailable().then(setHasNeural);
+  }, [loadSide]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setTab("search");
+        searchRef.current?.focus();
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        setInk((v) => !v);
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        setTab("translate");
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        setTab("packs");
+        void onImport();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  async function runSearch(q: string) {
+    if (!q.trim()) {
+      setHits([]);
+      return;
+    }
+    try {
+      setHits(await api.search(q.trim()));
+    } catch (e) {
+      setStatus(String(e));
+    }
+  }
+
+  function onQuery(q: string) {
+    setQuery(q);
+    if (timer.current) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => void runSearch(q), 140);
+  }
+
+  async function openEntry(id: number) {
+    try {
+      const d = await api.getEntry(id);
+      setEntry(d);
+      setHistory(await api.history());
+    } catch (e) {
+      setStatus(String(e));
+    }
+  }
+
+  async function onFav() {
+    if (!entry) return;
+    const on = await api.toggleFavorite(entry.id);
+    setEntry({ ...entry, favorite: on });
+    setFavorites(await api.favorites());
+  }
+
+  async function onImport() {
+    const path = await open({
+      multiple: false,
+      filters: [{ name: "Gói từ điển", extensions: ["json", "csv", "hydict"] }],
+    });
+    if (!path || Array.isArray(path)) return;
+    try {
+      const r = await api.importPack(path);
+      setStatus(`Đã thêm ${r.added} từ mới, bỏ qua ${r.skipped}`);
+      setPacks(await api.packs());
+    } catch (e) {
+      setStatus(String(e));
+    }
+  }
+
+  async function onScan() {
+    try {
+      const reports = await api.scanPacks();
+      const added = reports.reduce((n, r) => n + r.added, 0);
+      setStatus(reports.length ? `Quét xong: ${reports.length} file, thêm ${added} từ.` : "Thư mục packs trống.");
+      setPacks(await api.packs());
+    } catch (e) {
+      setStatus(String(e));
+    }
+  }
+
+  async function onExport(id: string) {
+    const path = await save({
+      defaultPath: `${id}.json`,
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (!path) return;
+    await api.exportPack(id, path);
+    setStatus("Đã xuất gói.");
+  }
+
+  async function doTranslate() {
+    try {
+      const r = await api.translate(src, dir);
+      setDst(r.text);
+      setNote(r.note);
+      setSegments(r.segments || []);
+      setNeuralText("");
+      if (hasNeural && src.trim()) {
+        setNeuralBusy(true);
+        const n = await neuralTranslate(src, dir);
+        setNeuralText(n || "");
+        setNeuralBusy(false);
+      }
+    } catch (e) {
+      setStatus(String(e));
+      setNeuralBusy(false);
+    }
+  }
+
+  async function savePref(key: string, value: string) {
+    await api.setSetting(key, value);
+    if (key === "theme") {
+      setTheme(value);
+      applyTheme(value);
+    }
+    if (key === "script" && (value === "hans" || value === "hant")) setScript(value);
+  }
+
+  const hero = entry
+    ? script === "hant"
+      ? entry.traditional || entry.simplified
+      : entry.simplified
+    : "";
+
+  const nav = useMemo(
+    () =>
+      [
+        ["search", "Tra từ"],
+        ["translate", "Dịch"],
+        ["favorites", "Sổ từ"],
+        ["packs", "Gói dữ liệu"],
+        ["settings", "Cài đặt"],
+      ] as const,
+    [],
+  );
+
+  return (
+    <div className={`shell ${ink ? "with-ink" : ""}`}>
+      <nav className="side">
+        <div className="brand">
+          <span className="seal">汉</span>
+          <div>
+            <strong>HanyuDict</strong>
+            <small>Từ điển Trung–Việt</small>
+          </div>
+        </div>
+        {nav.map(([id, label]) => (
+          <button key={id} className={tab === id ? "nav on" : "nav"} type="button" onClick={() => setTab(id)}>
+            {label}
+          </button>
+        ))}
+        <button className="nav" type="button" onClick={() => setInk((v) => !v)}>
+          Vẽ tay
+          <kbd>Ctrl+H</kbd>
+        </button>
+        <div className="side-foot">
+          <span>Offline</span>
+          <span>{info ? `${info.entryCount.toLocaleString("vi-VN")} mục` : "…"}</span>
+        </div>
+      </nav>
+
+      <main className="main">
+        {tab === "search" && (
+          <>
+            <header className="toolbar">
+              <input
+                ref={searchRef}
+                value={query}
+                onChange={(e) => onQuery(e.target.value)}
+                placeholder="Gõ chữ Hán, pinyin hoặc nghĩa tiếng Việt…"
+                autoFocus
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const next = await api.convert(query, "hans");
+                  onQuery(next);
+                }}
+              >
+                Giản
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const next = await api.convert(query, "hant");
+                  onQuery(next);
+                }}
+              >
+                Phồn
+              </button>
+              <button type="button" className="primary" onClick={() => setInk(true)}>
+                Vẽ tay
+              </button>
+            </header>
+            <div className="split">
+              <section className="list">
+                {hits.length === 0 && !query && (
+                  <div className="empty">
+                    <p>Tra từ Hán, pinyin (nihao / nǐ hǎo) hoặc nghĩa Việt.</p>
+                    <h3>Lịch sử</h3>
+                    {history.length === 0 && <p className="muted">Chưa có lịch sử.</p>}
+                    {history.map((h) => (
+                      <button
+                        key={h.id}
+                        className="hit"
+                        type="button"
+                        onClick={() => (h.entryId ? openEntry(h.entryId) : onQuery(h.query))}
+                      >
+                        <b>{h.simplified || h.query}</b>
+                        <span>{h.gloss || ""}</span>
+                      </button>
+                    ))}
+                    {history.length > 0 && (
+                      <button
+                        type="button"
+                        className="ghost"
+                        onClick={async () => {
+                          await api.clearHistory();
+                          setHistory([]);
+                        }}
+                      >
+                        Xóa lịch sử
+                      </button>
+                    )}
+                  </div>
+                )}
+                {hits.map((h) => (
+                  <button
+                    key={h.id}
+                    className={entry?.id === h.id ? "hit on" : "hit"}
+                    type="button"
+                    onClick={() => void openEntry(h.id)}
+                  >
+                    <b>{script === "hant" ? h.traditional || h.simplified : h.simplified}</b>
+                    <i>{h.pinyin}</i>
+                    {h.hsk ? <em>HSK {h.hsk}</em> : null}
+                    <span>{h.gloss}</span>
+                  </button>
+                ))}
+              </section>
+              <section className="detail">
+                {!entry && <p className="muted">Chọn một mục từ để xem nghĩa.</p>}
+                {entry && (
+                  <>
+                    <div className="hanzi-hero">{hero}</div>
+                    {entry.traditional && entry.traditional !== entry.simplified && (
+                      <p className="trad">
+                        {script === "hant" ? `Giản thể: ${entry.simplified}` : `Phồn thể: ${entry.traditional}`}
+                      </p>
+                    )}
+                    <p className="py">{entry.pinyin}</p>
+                    <div className="meta">
+                      {entry.hsk ? <span>HSK {entry.hsk}</span> : null}
+                      <span>{entry.packName}</span>
+                    </div>
+                    <ol className="senses">
+                      {entry.senses.map((s, i) => (
+                        <li key={i}>{s.glossVi}</li>
+                      ))}
+                    </ol>
+                    {entry.examples.length > 0 && (
+                      <div className="examples">
+                        {entry.examples.map((ex, i) => (
+                          <p key={i}>
+                            <b>{ex.zh}</b>
+                            <span>{ex.vi}</span>
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                    <button type="button" className={entry.favorite ? "primary" : ""} onClick={() => void onFav()}>
+                      {entry.favorite ? "Đã lưu" : "Lưu vào sổ từ"}
+                    </button>
+                  </>
+                )}
+              </section>
+            </div>
+          </>
+        )}
+
+        {tab === "translate" && (
+          <div className="translate">
+            <div className="toolbar">
+              <button type="button" className={dir === "zh-vi" ? "primary" : ""} onClick={() => setDir("zh-vi")}>
+                Trung → Việt
+              </button>
+              <button type="button" className={dir === "vi-zh" ? "primary" : ""} onClick={() => setDir("vi-zh")}>
+                Việt → Trung
+              </button>
+              <button type="button" className="primary" onClick={() => void doTranslate()}>
+                Dịch
+              </button>
+            </div>
+            <div className="cols">
+              <textarea value={src} onChange={(e) => setSrc(e.target.value)} placeholder="Dán đoạn văn…" />
+              <textarea value={dst} readOnly placeholder="Bản dịch từ điển…" />
+            </div>
+            {(hasNeural || neuralBusy || neuralText) && (
+              <div className="neural-box">
+                <strong>Neural {hasNeural ? "(offline, qua tiếng Anh)" : ""}</strong>
+                <p>{neuralBusy ? "Đang dịch neural lần đầu có thể chậm…" : neuralText || "Chưa có bản dịch neural."}</p>
+              </div>
+            )}
+            {segments.length > 0 && (
+              <div className="seg-row">
+                <p className="muted">Bấm từ nguồn để tra:</p>
+                {segments.map((s, i) =>
+                  s.entryId ? (
+                    <button
+                      key={i}
+                      type="button"
+                      className="chip click"
+                      title={s.dst}
+                      onClick={() => {
+                        setTab("search");
+                        void openEntry(s.entryId!);
+                      }}
+                    >
+                      {s.src}
+                    </button>
+                  ) : (
+                    <span key={i} className="chip">
+                      {s.src}
+                    </span>
+                  ),
+                )}
+              </div>
+            )}
+            {note && <p className="muted pad">{note}</p>}
+          </div>
+        )}
+
+        {tab === "favorites" && (
+          <section className="list pad">
+            {favorites.length === 0 && <p className="muted">Chưa lưu từ nào.</p>}
+            {favorites.map((h) => (
+              <button
+                key={h.id}
+                className="hit"
+                type="button"
+                onClick={() => {
+                  setTab("search");
+                  void openEntry(h.id);
+                }}
+              >
+                <b>{h.simplified}</b>
+                <i>{h.pinyin}</i>
+                <span>{h.gloss}</span>
+              </button>
+            ))}
+          </section>
+        )}
+
+        {tab === "packs" && (
+          <section className="packs pad">
+            <p>
+              Bổ sung từ điển bằng file JSON / CSV / .hydict trên máy (USB). Không cần mạng, không cần cài lại app.
+            </p>
+            <div className="toolbar">
+              <button type="button" className="primary" onClick={() => void onImport()}>
+                Thêm gói…
+              </button>
+              <button type="button" onClick={() => void onScan()}>
+                Quét thư mục packs
+              </button>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th>Tên</th>
+                  <th>Mục từ</th>
+                  <th>Ưu tiên</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {packs.map((p) => (
+                  <tr key={p.id}>
+                    <td>
+                      <b>{p.name}</b>
+                      <div className="muted">{p.id}</div>
+                    </td>
+                    <td>{p.entryCount}</td>
+                    <td>{p.priority}</td>
+                    <td className="row-actions">
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={p.enabled}
+                          disabled={p.id === "core"}
+                          onChange={(e) =>
+                            void api.setPackEnabled(p.id, e.target.checked).then(() => api.packs().then(setPacks))
+                          }
+                        />{" "}
+                        Bật
+                      </label>
+                      <button type="button" onClick={() => void onExport(p.id)}>
+                        Xuất
+                      </button>
+                      {p.id !== "core" && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api.removePack(p.id).then(async () => {
+                              setPacks(await api.packs());
+                              setStatus("Đã gỡ gói.");
+                            })
+                          }
+                        >
+                          Gỡ
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </section>
+        )}
+
+        {tab === "settings" && (
+          <section className="settings-page">
+            <h2>Cài đặt</h2>
+            <label>
+              Giao diện{" "}
+              <select value={theme} onChange={(e) => void savePref("theme", e.target.value)}>
+                <option value="system">Theo hệ thống</option>
+                <option value="light">Sáng</option>
+                <option value="dark">Tối</option>
+              </select>
+            </label>
+            <label>
+              Chữ Hán hiển thị{" "}
+              <select value={script} onChange={(e) => void savePref("script", e.target.value)}>
+                <option value="hans">Giản thể</option>
+                <option value="hant">Phồn thể</option>
+              </select>
+            </label>
+            <p className="muted">
+              Lõi: {info?.coreName} (phiên bản {info?.coreVersion}). Cài bản app mới sẽ tự cập nhật lõi, giữ gói user /
+              lịch sử / sổ từ.
+            </p>
+            <p className="muted">Thư mục dữ liệu: {info?.dataDir}</p>
+            <p>
+              Neural: {hasNeural ? "đã có model offline (pivot qua tiếng Anh)." : "chưa có model — chạy data/scripts/download_mt_models.ps1"}
+            </p>
+            <div className="toolbar">
+              <button type="button" onClick={() => void api.openDataDir()}>
+                Mở thư mục dữ liệu
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await api.clearHistory();
+                  setHistory([]);
+                  setStatus("Đã xóa lịch sử.");
+                }}
+              >
+                Xóa lịch sử
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await api.clearFavorites();
+                  setFavorites([]);
+                  setStatus("Đã xóa sổ từ.");
+                }}
+              >
+                Xóa sổ từ
+              </button>
+            </div>
+          </section>
+        )}
+
+        {status && (
+          <div className="toast" onClick={() => setStatus(null)}>
+            {status}
+          </div>
+        )}
+      </main>
+
+      {ink && (
+        <InkPad
+          onClose={() => setInk(false)}
+          onPick={(ch) => {
+            setTab("search");
+            setQuery(ch);
+            void runSearch(ch);
+            setInk(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+export default App;

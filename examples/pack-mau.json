@@ -1,0 +1,29 @@
+{
+  "pack": {
+    "id": "mau-bo-sung",
+    "name": "Gói mẫu — từ bổ sung",
+    "version": 1,
+    "locale": "zh-vi",
+    "priority": 100,
+    "mode": "upsert"
+  },
+  "entries": [
+    {
+      "simplified": "汉语",
+      "traditional": "漢語",
+      "pinyin": "hàn yǔ",
+      "hsk": 1,
+      "senses": ["tiếng Hán", "tiếng Trung (ngôn ngữ)"],
+      "examples": [
+        { "zh": "我在学习汉语。", "vi": "Tôi đang học tiếng Trung." }
+      ]
+    },
+    {
+      "simplified": "词典",
+      "traditional": "詞典",
+      "pinyin": "cí diǎn",
+      "hsk": 3,
+      "senses": ["từ điển"]
+    }
+  ]
+}
