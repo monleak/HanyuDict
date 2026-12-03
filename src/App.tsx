@@ -5,6 +5,7 @@ import { api } from "./lib/api";
 import { neuralAvailable, neuralTranslate } from "./lib/neural";
 import type { AppInfo, EntryDetail, HistoryItem, PackInfo, SearchHit, Tab, TranslateDir, TranslateSegment } from "./lib/types";
 import { isLatinHead } from "./lib/types";
+import AddEntry from "./components/AddEntry";
 import InkPad from "./components/InkPad";
 import Wordbook from "./components/Wordbook";
 import "./index.css";
@@ -202,6 +203,24 @@ function App() {
     if (!path) return;
     await api.exportPack(id, path);
     setStatus("Đã xuất gói.");
+  }
+
+  async function onTemplate(kind: "json" | "csv") {
+    const path = await save({
+      defaultPath: kind === "csv" ? "mau-goi.csv" : "mau-goi.json",
+      filters: [{ name: kind === "csv" ? "CSV" : "JSON", extensions: [kind] }],
+    });
+    if (!path) return;
+    try {
+      await api.savePackTemplate(path, kind);
+      setStatus(
+        kind === "csv"
+          ? "Đã lưu mẫu CSV. Cột senses: nhiều nghĩa cách nhau bằng dấu |."
+          : "Đã lưu mẫu JSON. Sửa file rồi dùng Thêm gói. Trường _huong_dan chỉ để đọc.",
+      );
+    } catch (e) {
+      setStatus(String(e));
+    }
   }
 
   async function doTranslate() {
@@ -477,6 +496,13 @@ function App() {
 
         {tab === "packs" && (
           <section className="packs pad">
+            <AddEntry
+              onStatus={setStatus}
+              onSaved={() => {
+                void api.packs().then(setPacks);
+              }}
+            />
+            <h2>Gói từ file</h2>
             <p>
               Bổ sung từ điển bằng file JSON / CSV / .hydict trên máy (USB). Không cần mạng, không cần cài lại app.
               Gói <b>Anh–Việt (tự động hoá)</b> đã nằm trong lõi: tra PLC, VFD, cảm biến, ISA tag…
@@ -488,7 +514,18 @@ function App() {
               <button type="button" onClick={() => void onScan()}>
                 Quét thư mục packs
               </button>
+              <button type="button" onClick={() => void onTemplate("json")}>
+                Mẫu JSON…
+              </button>
+              <button type="button" onClick={() => void onTemplate("csv")}>
+                Mẫu CSV…
+              </button>
             </div>
+            <p className="muted">
+              Mẫu JSON là một gói nhập được, kèm giải thích từng trường trong <b>_huong_dan</b> (app bỏ qua khi nhập).
+              Mẫu CSV có cột simplified, traditional, pinyin, hsk, senses. Nhiều nghĩa cách nhau bằng dấu |. CSV không
+              có ví dụ.
+            </p>
             <table>
               <thead>
                 <tr>

@@ -3,7 +3,9 @@ import type {
   AppInfo,
   EntryDetail,
   HistoryItem,
+  AddEntryResult,
   ImportReport,
+  NewEntryInput,
   PackInfo,
   SearchHit,
   TranslateResult,
@@ -29,6 +31,9 @@ export const api = {
     invoke<void>("set_pack_enabled", { id, enabled }),
   removePack: (id: string) => invoke<void>("remove_pack", { id }),
   exportPack: (id: string, path: string) => invoke<void>("export_pack", { id, path }),
+  addEntry: (entry: NewEntryInput) => invoke<AddEntryResult>("add_entry", { entry }),
+  savePackTemplate: (path: string, kind: "json" | "csv") =>
+    invoke<void>("save_pack_template", { path, kind }),
   translate: (text: string, direction: string) =>
     invoke<TranslateResult>("translate_text", { text, direction }),
   convert: (text: string, to: string) => invoke<string>("convert_script", { text, to }),

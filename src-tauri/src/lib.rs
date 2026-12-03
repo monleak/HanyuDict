@@ -115,6 +115,16 @@ async fn export_pack(state: State<'_, AppState>, id: String, path: String) -> Re
 }
 
 #[tauri::command]
+async fn add_entry(state: State<'_, AppState>, entry: packs::NewEntry) -> Result<packs::AddEntryResult, String> {
+    with_db_mut(&state, |db| packs::add_manual_entry(db, entry))
+}
+
+#[tauri::command]
+fn save_pack_template(path: String, kind: String) -> Result<(), String> {
+    packs::write_template(std::path::Path::new(&path), &kind)
+}
+
+#[tauri::command]
 async fn translate_text(state: State<'_, AppState>, text: String, direction: String) -> Result<TranslateResult, String> {
     with_db(&state, |db| Ok(translate::translate(db, &text, &direction)))
 }
@@ -287,6 +297,8 @@ pub fn run() {
             set_pack_enabled,
             remove_pack,
             export_pack,
+            add_entry,
+            save_pack_template,
             translate_text,
             convert_script,
             data_dir,

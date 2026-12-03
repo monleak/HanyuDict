@@ -53,6 +53,20 @@ export type ImportReport = {
   errors: string[];
 };
 
+export type NewEntryInput = {
+  simplified: string;
+  traditional?: string | null;
+  pinyin?: string | null;
+  hsk?: number | null;
+  senses: string[];
+  examples: { zh?: string | null; vi?: string | null }[];
+};
+
+export type AddEntryResult = {
+  id: number;
+  updated: boolean;
+};
+
 export type TranslateSegment = {
   src: string;
   dst: string;

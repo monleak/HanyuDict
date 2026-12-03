@@ -202,7 +202,52 @@ textarea {
   padding: 12px;
   resize: vertical;
 }
-.packs p { max-width: 62ch; }
+.packs {
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+}
+.packs h2 { font-size: 18px; margin: 4px 0 8px; }
+.packs .toolbar { flex-wrap: wrap; }
+.packs p { max-width: 68ch; }
+.entry-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 14px;
+  max-width: 720px;
+  margin-bottom: 28px;
+  padding-bottom: 20px;
+  border-bottom: 1px solid var(--line);
+}
+.entry-form h2, .entry-form > p { grid-column: 1 / -1; }
+.entry-form label, .field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.entry-form label.wide, .entry-form .wide { grid-column: 1 / -1; }
+.entry-form input, .entry-form textarea, .entry-form select {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 10px;
+  padding: 8px 10px;
+  color: var(--ink);
+  width: 100%;
+}
+.entry-form textarea { min-height: 72px; }
+.entry-form input:focus, .entry-form textarea:focus, .entry-form select:focus {
+  outline: none;
+  border-color: var(--seal);
+}
+.example-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 8px;
+  margin: 6px 0;
+}
+.entry-form .ghost { margin-top: 4px; }
 table { width: 100%; border-collapse: collapse; margin-top: 12px; }
 th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .row-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
