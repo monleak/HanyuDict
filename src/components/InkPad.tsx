@@ -23,7 +23,7 @@ export default function InkPad({ onPick, onClose }: Props) {
     const ctx = c.getContext("2d");
     if (!ctx) return;
     ctx.clearRect(0, 0, size, size);
-    ctx.strokeStyle = "#d7c4b0";
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 6]);
     ctx.beginPath();
@@ -33,7 +33,7 @@ export default function InkPad({ onPick, onClose }: Props) {
     ctx.lineTo(size - 8, size / 2);
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.strokeStyle = "#1a1410";
+    ctx.strokeStyle = "#f4f4f5";
     ctx.lineWidth = 4;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";

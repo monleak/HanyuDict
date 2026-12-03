@@ -18,13 +18,6 @@ import InkPad from "./components/InkPad";
 import Wordbook from "./components/Wordbook";
 import "./index.css";
 
-function applyTheme(theme: string) {
-  const root = document.documentElement;
-  root.classList.remove("theme-light", "theme-dark");
-  if (theme === "light") root.classList.add("theme-light");
-  if (theme === "dark") root.classList.add("theme-dark");
-}
-
 function App() {
   const [tab, setTab] = useState<Tab>("search");
   const [query, setQuery] = useState("");
@@ -45,7 +38,6 @@ function App() {
   const [dir, setDir] = useState<TranslateDir>("zh-vi");
   const [note, setNote] = useState("");
   const [script, setScript] = useState<"hans" | "hant">("hans");
-  const [theme, setTheme] = useState("system");
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [hasNeural, setHasNeural] = useState(false);
   const [neuralBusy, setNeuralBusy] = useState(false);
@@ -66,10 +58,6 @@ function App() {
       setInfo(await api.appInfo());
       const s = await api.settings();
       if (s.script === "hant" || s.script === "hans") setScript(s.script);
-      if (s.theme) {
-        setTheme(s.theme);
-        applyTheme(s.theme);
-      }
       const shortcut = Object.prototype.hasOwnProperty.call(s, "capture_shortcut")
         ? s.capture_shortcut
         : DEFAULT_CAPTURE_SHORTCUT;
@@ -436,10 +424,6 @@ function App() {
 
   async function savePref(key: string, value: string) {
     await api.setSetting(key, value);
-    if (key === "theme") {
-      setTheme(value);
-      applyTheme(value);
-    }
     if (key === "script" && (value === "hans" || value === "hant")) setScript(value);
   }
 
@@ -781,14 +765,6 @@ function App() {
         {tab === "settings" && (
           <section className="settings-page">
             <h2>Cài đặt</h2>
-            <label>
-              Giao diện{" "}
-              <select value={theme} onChange={(e) => void savePref("theme", e.target.value)}>
-                <option value="system">Theo hệ thống</option>
-                <option value="light">Sáng</option>
-                <option value="dark">Tối</option>
-              </select>
-            </label>
             <label>
               Chữ Hán hiển thị{" "}
               <select value={script} onChange={(e) => void savePref("script", e.target.value)}>
