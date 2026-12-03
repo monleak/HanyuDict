@@ -73,4 +73,18 @@ export type AppInfo = {
   dataDir: string;
 };
 
+export type ReviewStats = {
+  total: number;
+  due: number;
+};
+
+export type ReviewDir = "zh-vi" | "vi-zh";
+
+export type TranslateDir = "zh-vi" | "vi-zh" | "en-vi" | "vi-en";
+
 export type Tab = "search" | "translate" | "favorites" | "packs" | "settings";
+
+export function isLatinHead(s: string | null | undefined): boolean {
+  if (!s) return false;
+  return !/[\u3400-\u9FFF\uF900-\uFAFF]/.test(s);
+}

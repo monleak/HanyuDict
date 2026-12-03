@@ -7,9 +7,11 @@ import type {
   PackInfo,
   SearchHit,
   TranslateResult,
+  ReviewStats,
 } from "./types";
 
 export const api = {
+  dbReady: () => invoke<boolean>("db_ready"),
   search: (query: string) => invoke<SearchHit[]>("search_entries", { query }),
   getEntry: (id: number) => invoke<EntryDetail>("get_entry", { id }),
   history: () => invoke<HistoryItem[]>("list_history"),
@@ -17,6 +19,9 @@ export const api = {
   toggleFavorite: (id: number) => invoke<boolean>("toggle_favorite", { id }),
   favorites: () => invoke<SearchHit[]>("list_favorites"),
   clearFavorites: () => invoke<void>("clear_favorites"),
+  reviewQueue: (dueOnly: boolean) => invoke<SearchHit[]>("list_review_queue", { dueOnly }),
+  reviewStats: () => invoke<ReviewStats>("review_stats"),
+  gradeReview: (id: number, grade: number) => invoke<void>("grade_review", { id, grade }),
   packs: () => invoke<PackInfo[]>("list_packs"),
   importPack: (path: string) => invoke<ImportReport>("import_pack", { path }),
   scanPacks: () => invoke<ImportReport[]>("scan_packs"),

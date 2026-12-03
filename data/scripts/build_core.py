@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from en_vi_entries import iter_entries as iter_en_vi
 RAW = ROOT / "data" / "raw"
 OUT = ROOT / "src-tauri" / "resources" / "core.sqlite"
 CVDICT = RAW / "CVDICT.u8"
@@ -169,7 +171,18 @@ CREATE TABLE favorites (
   saved_at TEXT NOT NULL
 );
 
+CREATE TABLE reviews (
+  entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+  ease REAL NOT NULL DEFAULT 2.5,
+  interval_days INTEGER NOT NULL DEFAULT 0,
+  reps INTEGER NOT NULL DEFAULT 0,
+  lapses INTEGER NOT NULL DEFAULT 0,
+  due_at TEXT NOT NULL,
+  last_reviewed_at TEXT
+);
+
 CREATE INDEX idx_entries_simp ON entries(simplified);
+CREATE INDEX idx_entries_simp_nocase ON entries(simplified COLLATE NOCASE);
 CREATE INDEX idx_entries_trad ON entries(traditional);
 CREATE INDEX idx_entries_pinyin_norm ON entries(pinyin_norm);
 CREATE INDEX idx_entries_pinyin_num ON entries(pinyin_num);
@@ -247,7 +260,7 @@ def attach_examples(conn: sqlite3.Connection) -> int:
     return len(rows)
 
 
-CORE_VERSION = "2"
+CORE_VERSION = "3"
 
 
 def main() -> int:
@@ -307,6 +320,38 @@ def main() -> int:
     )
 
     conn.execute(
+        "INSERT INTO packs (id, name, version, priority, enabled, imported_at) "
+        "VALUES ('en-vi', 'Từ điển Anh–Việt (tự động hoá)', 1, 50, 1, datetime('now'))"
+    )
+    en_rows = []
+    en_senses = []
+    en_examples = []
+    en_count = 0
+    for head, senses, examples in iter_en_vi():
+        eid = next_id
+        next_id += 1
+        en_count += 1
+        en_rows.append((eid, head, None, None, None, None, None, "en-vi"))
+        for i, g in enumerate(senses):
+            en_senses.append((eid, g, "en-vi", i))
+        for zh, vi in examples:
+            en_examples.append((eid, zh, vi, "en-vi"))
+    conn.executemany(
+        "INSERT INTO entries (id, simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, pack_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        en_rows,
+    )
+    conn.executemany(
+        "INSERT INTO senses (entry_id, gloss_vi, source, ord) VALUES (?, ?, ?, ?)",
+        en_senses,
+    )
+    if en_examples:
+        conn.executemany(
+            "INSERT INTO examples (entry_id, zh, vi, source) VALUES (?, ?, ?, ?)",
+            en_examples,
+        )
+
+    conn.execute(
         """
         INSERT INTO fts_entries (simplified, traditional, pinyin_norm, pinyin_num, gloss_vi, entry_id)
         SELECT e.simplified, IFNULL(e.traditional, ''), IFNULL(e.pinyin_norm, ''),
@@ -318,12 +363,15 @@ def main() -> int:
     )
     n_ex = attach_examples(conn)
     conn.execute("UPDATE packs SET entry_count = ? WHERE id = 'core'", (len(entry_rows),))
+    conn.execute("UPDATE packs SET entry_count = ? WHERE id = 'en-vi'", (en_count,))
     conn.execute("INSERT INTO meta(key, value) VALUES ('core_version', ?)", (CORE_VERSION,))
-    conn.execute("INSERT INTO meta(key, value) VALUES ('core_name', 'CVDICT + HSK + Tatoeba')")
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('core_name', 'CVDICT + HSK + Tatoeba + Anh–Việt')"
+    )
     conn.commit()
     conn.close()
     print(
-        f"Wrote {OUT} with {len(entry_rows)} entries, {len(sense_rows)} senses, "
+        f"Wrote {OUT} with {len(entry_rows)} ZH–VI, {en_count} EN–VI, {len(sense_rows) + len(en_senses)} senses, "
         f"{n_ex} examples, HSK tags={len(hsk)}, version={CORE_VERSION}"
     )
     return 0

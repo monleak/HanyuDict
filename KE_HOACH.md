@@ -27,7 +27,7 @@ Xem [README.md](README.md), [docs/PACK-FORMAT.md](docs/PACK-FORMAT.md), [CREDITS
 ## Hai lớp dữ liệu
 
 - Lõi read-only đi kèm app (`core.sqlite` từ CVDICT)
-- Gói user: `%LOCALAPPDATA%\HanyuDict\packs\` — ưu tiên cao hơn lõi khi trùng
+- Gói user: `%APPDATA%\com.hanyudict.app\packs\` — ưu tiên cao hơn lõi khi trùng
 
 ## Lộ trình
 

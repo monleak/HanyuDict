@@ -66,6 +66,7 @@ button, input, textarea {
 button { cursor: pointer; }
 
 .shell {
+  position: relative;
   display: grid;
   grid-template-columns: 220px 1fr;
   height: 100%;
@@ -147,6 +148,7 @@ button.primary {
   border-radius: 10px;
   padding: 9px 14px;
 }
+button.primary:disabled { opacity: 0.45; cursor: default; }
 button.ghost, .list > button.ghost {
   background: transparent;
   border: 1px solid var(--line);
@@ -176,6 +178,9 @@ button.ghost, .list > button.ghost {
 .hit.on, .hit:hover { background: color-mix(in srgb, var(--seal) 8%, transparent); }
 .detail { padding: 28px 32px; }
 .hanzi-hero { font-size: 72px; line-height: 1; color: var(--hero); letter-spacing: 2px; }
+.hit.latin b { font-size: 15px; letter-spacing: 0; max-width: 240px; white-space: normal; line-height: 1.25; align-self: center; }
+.hanzi-hero.latin { font-size: clamp(22px, 4vw, 40px); letter-spacing: 0; line-height: 1.2; word-break: break-word; }
+.flash-hanzi.latin { font-size: 32px; letter-spacing: 0; }
 .trad, .py { margin: 6px 0; }
 .py { font-size: 20px; color: var(--seal); }
 .meta { display: flex; gap: 8px; margin: 8px 0 16px; color: var(--muted); font-size: 13px; }
@@ -232,6 +237,22 @@ th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line
 }
 .hanzi-btn:hover { border-color: var(--seal); }
 
+.boot-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: color-mix(in srgb, var(--paper) 88%, transparent);
+  text-align: center;
+  padding: 24px;
+}
+.boot-mask p { font-size: 18px; margin: 0; }
+.boot-mask small { color: var(--muted); max-width: 42ch; }
+
 .toast {
   position: absolute;
   bottom: 16px;
@@ -267,3 +288,160 @@ th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line
 .settings-page h2 { font-size: 18px; }
 .settings-page label, .settings-page p { display: block; margin: 12px 0; }
 .seg-row { padding: 8px 16px 16px; }
+
+.wordbook, .flash {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.wordbook .toolbar, .flash .toolbar { flex-wrap: wrap; }
+.wordbook .toolbar button, .flash .toolbar button {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.wordbook .toolbar button.primary, .flash .toolbar button.primary {
+  background: var(--seal);
+  color: #fff;
+  border-color: transparent;
+}
+.wordbook .list { flex: 1; border-right: 0; }
+
+.flash-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  margin-left: auto;
+}
+.flash-bar {
+  height: 4px;
+  background: var(--line);
+}
+.flash-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--seal);
+  transition: width 0.25s ease;
+}
+.flash-stage {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 20px 16px 8px;
+  min-height: 0;
+}
+.flash-scene {
+  width: min(520px, 92%);
+  height: min(340px, 52vh);
+  perspective: 1400px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  text-align: inherit;
+  cursor: pointer;
+}
+.flash-card {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  transform-style: preserve-3d;
+  transition: transform 0.5s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+.flash-scene.is-flipped .flash-card { transform: rotateY(180deg); }
+.flash-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 28px;
+  overflow: auto;
+  box-shadow: 0 14px 36px color-mix(in srgb, var(--ink) 10%, transparent);
+  user-select: none;
+}
+.flash-back { transform: rotateY(180deg); }
+.flash-hanzi {
+  font-size: clamp(42px, 8vw, 72px);
+  line-height: 1.15;
+  color: var(--hero);
+  letter-spacing: 2px;
+  text-align: center;
+}
+.flash-gloss {
+  font-size: clamp(20px, 3.4vw, 28px);
+  text-align: center;
+  line-height: 1.45;
+  max-width: 36ch;
+}
+.flash-gloss.back { font-size: 18px; color: var(--ink); }
+.flash-py { color: var(--seal); font-size: 20px; }
+.flash-face small { color: var(--muted); font-size: 12px; margin-top: 12px; }
+.flash-face em { color: var(--muted); font-style: normal; font-size: 13px; }
+.flash-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+  flex-wrap: wrap;
+  padding: 8px 16px 12px;
+}
+.flash-actions.grades { padding-bottom: 4px; }
+.grade {
+  min-width: 118px;
+  border-radius: 12px;
+  padding: 12px 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.grade.again { color: var(--seal); border-color: color-mix(in srgb, var(--seal) 45%, var(--line)); }
+.grade.good {
+  background: var(--seal);
+  color: #fff;
+  border-color: transparent;
+}
+.grade:disabled { opacity: 0.4; cursor: default; }
+.flash-hint {
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0 16px 16px;
+}
+.flash-hint .linkish, button.linkish {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--seal);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.flash-summary {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+}
+.flash-summary-hero { font-size: 42px; margin: 0; color: var(--hero); }
+.flash-summary ul { list-style: none; padding: 0; margin: 0; color: var(--muted); }
+.flash-summary li { margin: 6px 0; }
+.flash-summary li b { color: var(--ink); margin-right: 6px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .flash-card, .flash-bar > span { transition: none; }
+}

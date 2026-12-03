@@ -1,6 +1,6 @@
 # HanyuDict
 
-Từ điển tiếng Trung–Việt **offline** cho Windows 10/11: tra từ, dịch từng từ bằng từ điển, vẽ tay chữ Hán, bổ sung data bằng file local (không cần rebuild, không cần mạng).
+Từ điển tiếng Trung–Việt **offline** cho Windows 10/11: tra từ Hán/pinyin, **Anh–Việt** (nhiều thuật ngữ tự động hoá), dịch từng từ bằng từ điển, vẽ tay chữ Hán, bổ sung data bằng file local (không cần rebuild, không cần mạng).
 
 Kế hoạch chi tiết: [KE_HOACH.md](KE_HOACH.md).
 
@@ -34,13 +34,13 @@ Installer nằm trong `src-tauri/target/release/bundle/`.
 
 ## Bổ sung từ vựng
 
-Soạn `examples/pack-mau.json` rồi **Gói dữ liệu → Thêm gói…**, hoặc copy file vào `%LOCALAPPDATA%\HanyuDict\packs\` rồi **Quét thư mục packs**. Spec: [docs/PACK-FORMAT.md](docs/PACK-FORMAT.md).
+Soạn `examples/pack-mau.json` rồi **Gói dữ liệu → Thêm gói…**, hoặc copy file vào `%APPDATA%\com.hanyudict.app\packs\` rồi **Quét thư mục packs**. Spec: [docs/PACK-FORMAT.md](docs/PACK-FORMAT.md).
 
 ## Dữ liệu
 
-Xem [CREDITS.md](CREDITS.md). Lõi ~121.000 mục CVDICT, gắn HSK, ví dụ Tatoeba.
+Xem [CREDITS.md](CREDITS.md). Lõi ~121.000 mục CVDICT (Hán–Việt), gắn HSK, ví dụ Tatoeba, cộng gói **Anh–Việt** (ưu tiên thuật ngữ tự động hoá công nghiệp).
 
-Dịch đoạn: từ điển + tách từ (bấm từ để tra). Neural offline nếu đã có model (pivot ZH→EN→VI):
+Dịch đoạn: từ điển + tách từ (bấm từ để tra), gồm Trung↔Việt và Anh↔Việt. Neural offline nếu đã có model (pivot ZH→EN→VI, Anh↔Việt trực tiếp):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File data\scripts\download_mt_models.ps1

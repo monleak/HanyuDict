@@ -315,7 +315,7 @@ pub fn set_enabled(db: &Db, id: &str, enabled: bool) -> Result<(), String> {
 }
 
 pub fn remove_pack(db: &Db, id: &str) -> Result<(), String> {
-    if id == "core" {
+    if id == "core" || id == "en-vi" {
         return Err("Không thể gỡ gói lõi.".into());
     }
     db.conn
@@ -326,6 +326,9 @@ pub fn remove_pack(db: &Db, id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     db.conn
         .execute("DELETE FROM favorites WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![id])
+        .map_err(|e| e.to_string())?;
+    db.conn
+        .execute("DELETE FROM reviews WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![id])
         .map_err(|e| e.to_string())?;
     db.conn
         .execute("DELETE FROM entries WHERE pack_id = ?1", params![id])

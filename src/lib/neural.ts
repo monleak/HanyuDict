@@ -1,8 +1,12 @@
+import type { TranslateDir } from "./types";
+
 type Translator = (text: string) => Promise<string>;
 
 let ready: Promise<boolean> | null = null;
 let zhVi: Translator | null = null;
 let viZh: Translator | null = null;
+let enVi: Translator | null = null;
+let viEn: Translator | null = null;
 
 async function exists(url: string): Promise<boolean> {
   try {
@@ -63,23 +67,24 @@ async function loadPipe(name: string): Promise<Translator> {
 
 async function ensure(): Promise<boolean> {
   if (!(await neuralAvailable())) return false;
+  if (!enVi) enVi = await loadPipe("opus-mt-en-vi");
+  if (!viEn) viEn = await loadPipe("opus-mt-vi-en");
   if (!zhVi) {
     const a = await loadPipe("opus-mt-zh-en");
-    const b = await loadPipe("opus-mt-en-vi");
-    zhVi = async (t) => b(await a(t));
+    zhVi = async (t) => enVi!(await a(t));
   }
   if (!viZh) {
-    const a = await loadPipe("opus-mt-vi-en");
     const b = await loadPipe("opus-mt-en-zh");
-    viZh = async (t) => b(await a(t));
+    viZh = async (t) => b(await viEn!(t));
   }
   return true;
 }
 
-export async function neuralTranslate(text: string, direction: "zh-vi" | "vi-zh"): Promise<string | null> {
+export async function neuralTranslate(text: string, direction: TranslateDir): Promise<string | null> {
   try {
     if (!(await ensure())) return null;
-    const fn = direction === "vi-zh" ? viZh : zhVi;
+    const fn =
+      direction === "vi-zh" ? viZh : direction === "en-vi" ? enVi : direction === "vi-en" ? viEn : zhVi;
     if (!fn) return null;
     const t = text.trim();
     if (!t) return "";

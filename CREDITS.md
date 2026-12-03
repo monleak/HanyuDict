@@ -9,6 +9,10 @@ HanyuDict phân phối dữ liệu của bên thứ ba. Giữ nguyên ghi nhận
 
 Nghĩa tiếng Việt trong lõi đến từ CVDICT (dịch từ CEDICT, đã rà soát một phần). Có thể còn sai; hãy bổ sung bằng gói local.
 
+## Anh–Việt / tự động hoá
+
+Gói bundled `en-vi` do HanyuDict biên soạn: từ vựng Anh–Việt thông dụng và thuật ngữ tự động hoá công nghiệp (PLC, SCADA, DCS, instrument, điện, pneumatics, motion, mạng hiện trường, an toàn chức năng, ISA-5.1…). Không lấy từ từ điển thương mại.
+
 ## Viết tay
 
 - **HanziLookupJS** — Gugray / Jordan Kiang, GNU GPL.

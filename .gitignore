@@ -5,6 +5,8 @@ node_modules/
 dist/
 dist-ssr/
 *.local
+release/
+.pack-stage/
 
 # Logs
 logs/
@@ -19,6 +21,8 @@ lerna-debug.log*
 src-tauri/target/
 src-tauri/gen/schemas/
 src-tauri/WixTools/
+src-tauri/WebView2Runtime/
+src-tauri/webview2-cache/
 *.pdb
 
 # Dictionary core (rebuild: python data/scripts/build_core.py)

@@ -45,6 +45,8 @@ pub fn translate(db: &Db, text: &str, direction: &str) -> TranslateResult {
     }
     match direction {
         "vi-zh" => translate_vi_zh(db, text),
+        "en-vi" => translate_en_vi(db, text),
+        "vi-en" => translate_vi_en(db, text),
         _ => translate_zh_vi(db, text),
     }
 }
@@ -113,6 +115,14 @@ fn translate_zh_vi(db: &Db, text: &str) -> TranslateResult {
 }
 
 fn translate_vi_zh(db: &Db, text: &str) -> TranslateResult {
+    translate_vi_target(db, text, false)
+}
+
+fn translate_vi_en(db: &Db, text: &str) -> TranslateResult {
+    translate_vi_target(db, text, true)
+}
+
+fn translate_vi_target(db: &Db, text: &str, to_en: bool) -> TranslateResult {
     let mut out = Vec::new();
     let mut segments = Vec::new();
     for token in text.split_whitespace() {
@@ -126,7 +136,12 @@ fn translate_vi_zh(db: &Db, text: &str) -> TranslateResult {
             });
             continue;
         }
-        if let Some(hit) = db.lookup_vi_to_zh(clean) {
+        let hit = if to_en {
+            db.lookup_vi_to_en(clean)
+        } else {
+            db.lookup_vi_to_zh(clean)
+        };
+        if let Some(hit) = hit {
             out.push(hit.simplified.clone());
             segments.push(TranslateSegment {
                 src: clean.to_string(),
@@ -143,11 +158,73 @@ fn translate_vi_zh(db: &Db, text: &str) -> TranslateResult {
         }
     }
     TranslateResult {
-        text: out.join(""),
+        text: out.join(if to_en { " " } else { "" }),
         engine: "dictionary".into(),
-        note: "Dịch Việt→Trung bằng tra nghĩa từ điển. Bấm cụm để tra.".into(),
+        note: if to_en {
+            "Dịch Việt→Anh bằng tra nghĩa từ điển. Bấm cụm để tra.".into()
+        } else {
+            "Dịch Việt→Trung bằng tra nghĩa từ điển. Bấm cụm để tra.".into()
+        },
         segments,
     }
+}
+
+fn clean_en_token(token: &str) -> String {
+    token
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '+' && c != '%')
+        .to_string()
+}
+
+fn translate_en_vi(db: &Db, text: &str) -> TranslateResult {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut out = Vec::new();
+    let mut segments = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut matched: Option<(usize, i64, String)> = None;
+        let max = (tokens.len() - i).min(6);
+        for len in (1..=max).rev() {
+            let parts: Vec<String> = tokens[i..i + len].iter().map(|t| clean_en_token(t)).collect();
+            if parts.iter().any(|p| p.is_empty()) {
+                continue;
+            }
+            let phrase = parts.join(" ");
+            if let Some((id, head, gloss)) = db.lookup_word(&phrase) {
+                if !is_cjk_str(&head) {
+                    matched = Some((len, id, first_gloss(&gloss)));
+                    break;
+                }
+            }
+        }
+        if let Some((len, id, dst)) = matched {
+            let src = tokens[i..i + len].join(" ");
+            out.push(dst.clone());
+            segments.push(TranslateSegment {
+                src,
+                dst,
+                entry_id: Some(id),
+            });
+            i += len;
+        } else {
+            out.push(tokens[i].to_string());
+            segments.push(TranslateSegment {
+                src: tokens[i].to_string(),
+                dst: tokens[i].to_string(),
+                entry_id: None,
+            });
+            i += 1;
+        }
+    }
+    TranslateResult {
+        text: out.join(" "),
+        engine: "dictionary".into(),
+        note: "Dịch Anh→Việt bằng từ điển (ưu tiên thuật ngữ tự động hoá). Bấm cụm nguồn để tra.".into(),
+        segments,
+    }
+}
+
+fn is_cjk_str(s: &str) -> bool {
+    s.chars().any(is_cjk)
 }
 
 pub fn convert_script(text: &str, to: &str) -> String {

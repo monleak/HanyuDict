@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { api } from "./lib/api";
 import { neuralAvailable, neuralTranslate } from "./lib/neural";
-import type { AppInfo, EntryDetail, HistoryItem, PackInfo, SearchHit, Tab, TranslateSegment } from "./lib/types";
+import type { AppInfo, EntryDetail, HistoryItem, PackInfo, SearchHit, Tab, TranslateDir, TranslateSegment } from "./lib/types";
+import { isLatinHead } from "./lib/types";
 import InkPad from "./components/InkPad";
+import Wordbook from "./components/Wordbook";
 import "./index.css";
 
 function applyTheme(theme: string) {
@@ -27,15 +30,18 @@ function App() {
   const [dst, setDst] = useState("");
   const [neuralText, setNeuralText] = useState("");
   const [segments, setSegments] = useState<TranslateSegment[]>([]);
-  const [dir, setDir] = useState<"zh-vi" | "vi-zh">("zh-vi");
+  const [dir, setDir] = useState<TranslateDir>("zh-vi");
   const [note, setNote] = useState("");
   const [script, setScript] = useState<"hans" | "hant">("hans");
   const [theme, setTheme] = useState("system");
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [hasNeural, setHasNeural] = useState(false);
   const [neuralBusy, setNeuralBusy] = useState(false);
+  const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const timer = useRef<number | null>(null);
+  const searchGen = useRef(0);
 
   const loadSide = useCallback(async () => {
     try {
@@ -55,8 +61,47 @@ function App() {
   }, []);
 
   useEffect(() => {
-    void loadSide();
-    void neuralAvailable().then(setHasNeural);
+    let stop = false;
+    let unlistenReady: (() => void) | undefined;
+    let unlistenErr: (() => void) | undefined;
+
+    async function markReady() {
+      if (stop) return;
+      setBooting(false);
+      setBootError(null);
+      await loadSide();
+      void neuralAvailable().then(setHasNeural);
+    }
+
+    void (async () => {
+      try {
+        unlistenReady = await listen("db-ready", () => {
+          void markReady();
+        });
+        unlistenErr = await listen<string>("db-error", (e) => {
+          if (!stop) setBootError(e.payload);
+        });
+      } catch {
+        /* not running inside Tauri */
+      }
+      for (let i = 0; i < 160 && !stop; i++) {
+        try {
+          if (await api.dbReady()) {
+            await markReady();
+            return;
+          }
+        } catch {
+          /* backend chưa sẵn */
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    })();
+
+    return () => {
+      stop = true;
+      unlistenReady?.();
+      unlistenErr?.();
+    };
   }, [loadSide]);
 
   useEffect(() => {
@@ -89,9 +134,13 @@ function App() {
       setHits([]);
       return;
     }
+    const gen = ++searchGen.current;
     try {
-      setHits(await api.search(q.trim()));
+      const hits = await api.search(q.trim());
+      if (gen !== searchGen.current) return;
+      setHits(hits);
     } catch (e) {
+      if (gen !== searchGen.current) return;
       setStatus(String(e));
     }
   }
@@ -203,6 +252,16 @@ function App() {
 
   return (
     <div className={`shell ${ink ? "with-ink" : ""}`}>
+      {booting && (
+        <div className="boot-mask">
+          <p>{bootError || "Đang tải từ điển…"}</p>
+          <small>
+            {bootError
+              ? "Hãy tắt HanyuDict trong Task Manager rồi mở lại."
+              : "Cửa sổ vẫn dùng được; lần đầu sau cập nhật lõi chỉ mất vài giây."}
+          </small>
+        </div>
+      )}
       <nav className="side">
         <div className="brand">
           <span className="seal">汉</span>
@@ -234,8 +293,9 @@ function App() {
                 ref={searchRef}
                 value={query}
                 onChange={(e) => onQuery(e.target.value)}
-                placeholder="Gõ chữ Hán, pinyin hoặc nghĩa tiếng Việt…"
+                placeholder="Gõ chữ Hán, pinyin, tiếng Anh hoặc nghĩa tiếng Việt…"
                 autoFocus
+                disabled={booting}
               />
               <button
                 type="button"
@@ -263,7 +323,7 @@ function App() {
               <section className="list">
                 {hits.length === 0 && !query && (
                   <div className="empty">
-                    <p>Tra từ Hán, pinyin (nihao / nǐ hǎo) hoặc nghĩa Việt.</p>
+                    <p>Tra từ Hán, pinyin (nihao / nǐ hǎo), tiếng Anh (PLC, sensor) hoặc nghĩa Việt.</p>
                     <h3>Lịch sử</h3>
                     {history.length === 0 && <p className="muted">Chưa có lịch sử.</p>}
                     {history.map((h) => (
@@ -294,13 +354,13 @@ function App() {
                 {hits.map((h) => (
                   <button
                     key={h.id}
-                    className={entry?.id === h.id ? "hit on" : "hit"}
+                    className={entry?.id === h.id ? `hit on${isLatinHead(h.simplified) ? " latin" : ""}` : `hit${isLatinHead(h.simplified) ? " latin" : ""}`}
                     type="button"
                     onClick={() => void openEntry(h.id)}
                   >
                     <b>{script === "hant" ? h.traditional || h.simplified : h.simplified}</b>
                     <i>{h.pinyin}</i>
-                    {h.hsk ? <em>HSK {h.hsk}</em> : null}
+                    {h.hsk ? <em>HSK {h.hsk}</em> : h.packId === "en-vi" ? <em>EN–VI</em> : null}
                     <span>{h.gloss}</span>
                   </button>
                 ))}
@@ -309,7 +369,7 @@ function App() {
                 {!entry && <p className="muted">Chọn một mục từ để xem nghĩa.</p>}
                 {entry && (
                   <>
-                    <div className="hanzi-hero">{hero}</div>
+                    <div className={isLatinHead(hero) ? "hanzi-hero latin" : "hanzi-hero"}>{hero}</div>
                     {entry.traditional && entry.traditional !== entry.simplified && (
                       <p className="trad">
                         {script === "hant" ? `Giản thể: ${entry.simplified}` : `Phồn thể: ${entry.traditional}`}
@@ -353,6 +413,12 @@ function App() {
               </button>
               <button type="button" className={dir === "vi-zh" ? "primary" : ""} onClick={() => setDir("vi-zh")}>
                 Việt → Trung
+              </button>
+              <button type="button" className={dir === "en-vi" ? "primary" : ""} onClick={() => setDir("en-vi")}>
+                Anh → Việt
+              </button>
+              <button type="button" className={dir === "vi-en" ? "primary" : ""} onClick={() => setDir("vi-en")}>
+                Việt → Anh
               </button>
               <button type="button" className="primary" onClick={() => void doTranslate()}>
                 Dịch
@@ -398,30 +464,22 @@ function App() {
         )}
 
         {tab === "favorites" && (
-          <section className="list pad">
-            {favorites.length === 0 && <p className="muted">Chưa lưu từ nào.</p>}
-            {favorites.map((h) => (
-              <button
-                key={h.id}
-                className="hit"
-                type="button"
-                onClick={() => {
-                  setTab("search");
-                  void openEntry(h.id);
-                }}
-              >
-                <b>{h.simplified}</b>
-                <i>{h.pinyin}</i>
-                <span>{h.gloss}</span>
-              </button>
-            ))}
-          </section>
+          <Wordbook
+            favorites={favorites}
+            script={script}
+            onStatus={setStatus}
+            onOpenEntry={(id) => {
+              setTab("search");
+              void openEntry(id);
+            }}
+          />
         )}
 
         {tab === "packs" && (
           <section className="packs pad">
             <p>
               Bổ sung từ điển bằng file JSON / CSV / .hydict trên máy (USB). Không cần mạng, không cần cài lại app.
+              Gói <b>Anh–Việt (tự động hoá)</b> đã nằm trong lõi: tra PLC, VFD, cảm biến, ISA tag…
             </p>
             <div className="toolbar">
               <button type="button" className="primary" onClick={() => void onImport()}>
@@ -464,7 +522,7 @@ function App() {
                       <button type="button" onClick={() => void onExport(p.id)}>
                         Xuất
                       </button>
-                      {p.id !== "core" && (
+                      {p.id !== "core" && p.id !== "en-vi" && (
                         <button
                           type="button"
                           onClick={() =>

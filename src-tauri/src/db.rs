@@ -1,5 +1,7 @@
+use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
@@ -81,19 +83,30 @@ fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn resource_core(app: &AppHandle) -> Result<PathBuf, String> {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/core.sqlite");
-    let candidates = [
-        app.path()
-            .resolve("resources/core.sqlite", tauri::path::BaseDirectory::Resource)
-            .ok(),
-        app.path()
-            .resolve("core.sqlite", tauri::path::BaseDirectory::Resource)
-            .ok(),
-        Some(manifest),
-        Some(PathBuf::from("resources/core.sqlite")),
-        Some(PathBuf::from("src-tauri/resources/core.sqlite")),
-    ];
-    for p in candidates.into_iter().flatten() {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+    {
+        candidates.push(dir.join("resources/core.sqlite"));
+        candidates.push(dir.join("core.sqlite"));
+    }
+    if let Ok(p) = app
+        .path()
+        .resolve("resources/core.sqlite", tauri::path::BaseDirectory::Resource)
+    {
+        candidates.push(p);
+    }
+    if let Ok(p) = app
+        .path()
+        .resolve("core.sqlite", tauri::path::BaseDirectory::Resource)
+    {
+        candidates.push(p);
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/core.sqlite"));
+    candidates.push(PathBuf::from("resources/core.sqlite"));
+    candidates.push(PathBuf::from("src-tauri/resources/core.sqlite"));
+    for p in candidates {
         if p.exists() {
             return Ok(p);
         }
@@ -117,78 +130,135 @@ fn meta_get(conn: &Connection, key: &str) -> Option<String> {
         .ok()
 }
 
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewStats {
+    pub total: i64,
+    pub due: i64,
+}
+
 fn ensure_aux_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS reviews (
+           entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+           ease REAL NOT NULL DEFAULT 2.5,
+           interval_days INTEGER NOT NULL DEFAULT 0,
+           reps INTEGER NOT NULL DEFAULT 0,
+           lapses INTEGER NOT NULL DEFAULT 0,
+           due_at TEXT NOT NULL,
+           last_reviewed_at TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_entries_simp_nocase ON entries(simplified COLLATE NOCASE);",
     )
     .map_err(|e| e.to_string())
 }
 
-fn refresh_core(conn: &Connection, bundled: &Path) -> Result<(), String> {
-    conn.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS fav_keys (simplified TEXT, pinyin_num TEXT);
-         DELETE FROM fav_keys;
-         INSERT INTO fav_keys
-           SELECT e.simplified, e.pinyin_num FROM favorites f JOIN entries e ON e.id = f.entry_id;",
+fn sqlite_sidecar(dest: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{}", dest.to_string_lossy(), suffix))
+}
+
+fn remove_sidecars(dest: &Path) {
+    let _ = fs::remove_file(sqlite_sidecar(dest, "-wal"));
+    let _ = fs::remove_file(sqlite_sidecar(dest, "-shm"));
+}
+
+fn wal_is_huge(dest: &Path) -> bool {
+    fs::metadata(sqlite_sidecar(dest, "-wal"))
+        .map(|m| m.len() > 2_000_000)
+        .unwrap_or(false)
+}
+
+fn peek_core_version(path: &Path) -> Option<String> {
+    if wal_is_huge(path) {
+        return None;
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(400));
+    meta_get(&conn, "core_version")
+}
+
+fn restore_user_data(conn: &Connection, old: &Path) -> Result<(), String> {
+    if !old.exists() {
+        return Ok(());
+    }
+    let _ = conn.execute("DETACH DATABASE old", []);
+    conn.execute(
+        "ATTACH DATABASE ?1 AS old",
+        params![old.to_string_lossy().as_ref()],
     )
-    .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM entries WHERE pack_id = 'core'", [])
+    .map_err(|e| format!("ATTACH old: {e}"))?;
+    let _ = conn.execute_batch(
+        "INSERT OR REPLACE INTO settings(key, value) SELECT key, value FROM old.settings;
+         INSERT INTO history (query, entry_id, looked_up_at)
+           SELECT query, NULL, looked_up_at FROM old.history;
+         INSERT OR REPLACE INTO packs (id, name, version, priority, enabled, imported_at, file_path, entry_count)
+           SELECT id, name, version, priority, enabled, imported_at, file_path, entry_count
+           FROM old.packs WHERE id NOT IN ('core', 'en-vi');
+         INSERT INTO entries (simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id)
+           SELECT simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id
+           FROM old.entries WHERE pack_id NOT IN ('core', 'en-vi');
+         INSERT INTO senses (entry_id, gloss_vi, source, ord)
+           SELECT e.id, s.gloss_vi, s.source, s.ord
+           FROM old.senses s
+           JOIN old.entries be ON be.id = s.entry_id AND be.pack_id NOT IN ('core', 'en-vi')
+           JOIN entries e ON e.pack_id = be.pack_id AND e.simplified = be.simplified
+             AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');
+         INSERT INTO examples (entry_id, zh, vi, source)
+           SELECT e.id, x.zh, x.vi, x.source
+           FROM old.examples x
+           JOIN old.entries be ON be.id = x.entry_id AND be.pack_id NOT IN ('core', 'en-vi')
+           JOIN entries e ON e.pack_id = be.pack_id AND e.simplified = be.simplified
+             AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');
+         INSERT OR IGNORE INTO favorites (entry_id, saved_at)
+           SELECT e.id, f.saved_at
+           FROM old.favorites f
+           JOIN old.entries be ON be.id = f.entry_id
+           JOIN entries e ON e.simplified = be.simplified
+             AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');
+         INSERT OR REPLACE INTO reviews (entry_id, ease, interval_days, reps, lapses, due_at, last_reviewed_at)
+           SELECT e.id, r.ease, r.interval_days, r.reps, r.lapses, r.due_at, r.last_reviewed_at
+           FROM old.reviews r
+           JOIN old.entries be ON be.id = r.entry_id
+           JOIN entries e ON e.simplified = be.simplified
+             AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');",
+    );
+    let _ = conn.execute("DETACH DATABASE old", []);
+    Ok(())
+}
+
+fn replace_with_bundled(dest: &Path, bundled: &Path) -> Result<(), String> {
+    let bak = dest.with_extension("sqlite.bak");
+    if dest.exists() {
+        fs::copy(dest, &bak).map_err(|e| format!("Không sao lưu DB cũ: {e}"))?;
+    }
+    fs::copy(bundled, dest).map_err(|e| format!("Không copy được từ điển lõi: {e}"))?;
+    remove_sidecars(dest);
+    let conn = Connection::open(dest).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
-    let _ = conn.execute("DETACH DATABASE bundled", []);
-    conn.execute(
-        "ATTACH DATABASE ?1 AS bundled",
-        params![bundled.to_string_lossy().as_ref()],
-    )
-    .map_err(|e| format!("ATTACH core: {e}"))?;
-    conn.execute(
-        "INSERT OR REPLACE INTO packs (id, name, version, priority, enabled, imported_at, file_path, entry_count)
-         SELECT id, name, version, priority, enabled, imported_at, file_path, entry_count
-         FROM bundled.packs WHERE id = 'core'",
-        [],
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;",
     )
     .map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO entries (simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id)
-         SELECT simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id
-         FROM bundled.entries WHERE pack_id = 'core'",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO senses (entry_id, gloss_vi, source, ord)
-         SELECT e.id, s.gloss_vi, s.source, s.ord
-         FROM bundled.senses s
-         JOIN bundled.entries be ON be.id = s.entry_id AND be.pack_id = 'core'
-         JOIN entries e ON e.pack_id = 'core' AND e.simplified = be.simplified
-           AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'')",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO examples (entry_id, zh, vi, source)
-         SELECT e.id, x.zh, x.vi, x.source
-         FROM bundled.examples x
-         JOIN bundled.entries be ON be.id = x.entry_id AND be.pack_id = 'core'
-         JOIN entries e ON e.pack_id = 'core' AND e.simplified = be.simplified
-           AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'')",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT OR IGNORE INTO favorites (entry_id, saved_at)
-         SELECT e.id, datetime('now') FROM entries e
-         JOIN fav_keys k ON k.simplified = e.simplified
-           AND IFNULL(k.pinyin_num,'') = IFNULL(e.pinyin_num,'')",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) SELECT key, value FROM bundled.meta",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute("DETACH DATABASE bundled", []).map_err(|e| e.to_string())?;
+    let _ = restore_user_data(&conn, &bak);
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|e| e.to_string())?;
+    let user_packs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE pack_id NOT IN ('core', 'en-vi')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if user_packs > 0 {
+        let db = Db { conn };
+        db.rebuild_user_fts()?;
+    }
+    let _ = fs::remove_file(&bak);
     Ok(())
 }
 
@@ -199,8 +269,17 @@ pub fn open_db(app: &AppHandle) -> Result<Db, String> {
 
     let dest = data_dir.join("hanyudict.sqlite");
     let src = resource_core(app)?;
+    let bundled_ver = peek_core_version(&src).unwrap_or_else(|| "0".into());
+
     if !dest.exists() {
         fs::copy(&src, &dest).map_err(|e| format!("Không copy được từ điển lõi: {e}"))?;
+        remove_sidecars(&dest);
+    } else {
+        let local_ver = peek_core_version(&dest);
+        let stale = local_ver.as_deref() != Some(bundled_ver.as_str());
+        if stale || wal_is_huge(&dest) {
+            replace_with_bundled(&dest, &src)?;
+        }
     }
 
     let conn = Connection::open(&dest).map_err(|e| e.to_string())?;
@@ -213,22 +292,6 @@ pub fn open_db(app: &AppHandle) -> Result<Db, String> {
     )
     .map_err(|e| e.to_string())?;
     ensure_aux_tables(&conn)?;
-
-    let bundled_ver = {
-        let b = Connection::open_with_flags(
-            &src,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|e| e.to_string())?;
-        meta_get(&b, "core_version").unwrap_or_else(|| "0".into())
-    };
-    let local_ver = meta_get(&conn, "core_version").unwrap_or_else(|| "1".into());
-    if bundled_ver != local_ver {
-        refresh_core(&conn, &src)?;
-        let db = Db { conn };
-        db.rebuild_fts()?;
-        return Ok(db);
-    }
     Ok(Db { conn })
 }
 
@@ -243,8 +306,21 @@ fn looks_like_pinyin(q: &str) -> bool {
     let t = q.trim();
     !t.is_empty()
         && !is_hanzi_query(t)
+        && !looks_like_english(t)
         && t.chars()
             .all(|c| c.is_ascii_alphabetic() || c.is_ascii_digit() || c.is_whitespace() || "āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüv'".contains(c))
+}
+
+fn looks_like_english(q: &str) -> bool {
+    let t = q.trim();
+    t.chars().any(|c| matches!(c, '-' | '/' | '+' | '&' | '%' | '.' | ','))
+        || t.split_whitespace().nth(1).is_some()
+        || (t.chars().any(|c| c.is_ascii_digit()) && t.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+fn is_ascii_query(q: &str) -> bool {
+    q.chars()
+        .all(|c| c.is_ascii() || "āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜü".contains(c))
 }
 
 fn pinyin_norm(q: &str) -> String {
@@ -255,23 +331,42 @@ fn pinyin_norm(q: &str) -> String {
         .collect()
 }
 
+fn like_escape(q: &str) -> String {
+    q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+fn merge_hits(limit: i64, batches: impl IntoIterator<Item = Vec<SearchHit>>) -> Vec<SearchHit> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for batch in batches {
+        for hit in batch {
+            if seen.insert(hit.id) {
+                out.push(hit);
+                if out.len() as i64 >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 const LOOKUP_SQL: &str = r#"
 WITH ranked AS (
-  SELECT e.id, e.simplified, e.traditional, e.pinyin, e.pinyin_norm, e.hsk, e.pack_id, p.priority,
-         GROUP_CONCAT(s.gloss_vi, ' · ') AS gloss,
+  SELECT e.id, e.simplified, e.traditional, e.pinyin, e.pinyin_norm, e.hsk, e.pack_id, e.pinyin_num, p.priority,
          ROW_NUMBER() OVER (
            PARTITION BY e.simplified, IFNULL(e.pinyin_num, '')
            ORDER BY p.priority DESC, e.id
          ) AS rn
   FROM entries e
   JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
-  JOIN senses s ON s.entry_id = e.id
   WHERE {where}
-  GROUP BY e.id
 )
-SELECT id, simplified, traditional, pinyin, hsk, gloss, pack_id
-FROM ranked
-WHERE rn = 1
+SELECT r.id, r.simplified, r.traditional, r.pinyin, r.hsk,
+       (SELECT GROUP_CONCAT(s.gloss_vi, ' · ') FROM senses s WHERE s.entry_id = r.id) AS gloss,
+       r.pack_id
+FROM ranked r
+WHERE r.rn = 1
 ORDER BY {order}
 LIMIT ?1
 "#;
@@ -296,11 +391,51 @@ impl Db {
         }
         let limit = limit.clamp(1, 80);
         if is_hanzi_query(q) {
-            self.search_hanzi(q, limit)
-        } else if looks_like_pinyin(q) {
-            self.search_pinyin(q, limit)
+            return self.search_hanzi(q, limit);
+        }
+        let latin = self.search_latin(q, limit)?;
+        let pinyin = if looks_like_pinyin(q) {
+            self.search_pinyin(q, limit)?
         } else {
-            self.search_gloss(q, limit)
+            vec![]
+        };
+        let gloss = if !is_ascii_query(q) || (latin.is_empty() && pinyin.is_empty() && q.chars().count() >= 3) {
+            self.search_gloss(q, limit)?
+        } else {
+            vec![]
+        };
+        Ok(merge_hits(limit, [latin, pinyin, gloss]))
+    }
+
+    fn search_latin(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
+        let escaped = like_escape(q);
+        let prefix = format!("{escaped}%");
+        let contains = format!("%{escaped}%");
+        let use_contains = q.chars().count() >= 3;
+        let where_sql = if use_contains {
+            "(e.pack_id = 'en-vi' OR (e.pinyin IS NULL AND IFNULL(e.pinyin_norm,'') = '')) \
+             AND (e.simplified = ?2 COLLATE NOCASE OR e.simplified LIKE ?3 ESCAPE '\\' OR e.simplified LIKE ?4 ESCAPE '\\')"
+        } else {
+            "(e.pack_id = 'en-vi' OR (e.pinyin IS NULL AND IFNULL(e.pinyin_norm,'') = '')) \
+             AND (e.simplified = ?2 COLLATE NOCASE OR e.simplified LIKE ?3 ESCAPE '\\')"
+        };
+        let sql = LOOKUP_SQL
+            .replace("{where}", where_sql)
+            .replace(
+                "{order}",
+                "CASE WHEN simplified = ?2 COLLATE NOCASE THEN 0 WHEN simplified LIKE ?3 ESCAPE '\\' THEN 1 ELSE 2 END, LENGTH(simplified), id",
+            );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        if use_contains {
+            let rows = stmt
+                .query_map(params![limit, q, prefix, contains], map_hit)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        } else {
+            let rows = stmt
+                .query_map(params![limit, q, prefix], map_hit)
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
         }
     }
 
@@ -321,12 +456,26 @@ impl Db {
         if norm.is_empty() {
             return Ok(vec![]);
         }
+        let exact_only = norm.chars().count() < 2;
         let sql = LOOKUP_SQL
-            .replace("{where}", "(e.pinyin_norm = ?2 OR e.pinyin_num LIKE ?3 OR e.pinyin_norm LIKE ?4)")
+            .replace(
+                "{where}",
+                if exact_only {
+                    "e.pinyin_norm = ?2"
+                } else {
+                    "(e.pinyin_norm = ?2 OR e.pinyin_num LIKE ?3 OR e.pinyin_norm LIKE ?4)"
+                },
+            )
             .replace("{order}", "CASE WHEN pinyin_norm = ?2 THEN 0 ELSE 1 END, LENGTH(simplified), id");
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        if exact_only {
+            let rows = stmt
+                .query_map(params![limit, norm], map_hit)
+                .map_err(|e| e.to_string())?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
+        }
         let num_like = format!("{}%", q.trim().to_lowercase());
         let norm_like = format!("{norm}%");
-        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![limit, norm, num_like, norm_like], map_hit)
             .map_err(|e| e.to_string())?;
@@ -339,22 +488,23 @@ impl Db {
             return Ok(vec![]);
         }
         let sql = r#"
-            WITH ranked AS (
+            WITH hits AS (
+              SELECT entry_id FROM fts_entries WHERE gloss_vi MATCH ?2 LIMIT 80
+            ),
+            ranked AS (
               SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, e.pack_id, p.priority,
-                     GROUP_CONCAT(s.gloss_vi, ' · ') AS gloss,
                      ROW_NUMBER() OVER (
                        PARTITION BY e.simplified, IFNULL(e.pinyin_num, '')
                        ORDER BY p.priority DESC, e.id
                      ) AS rn
-              FROM fts_entries f
-              JOIN entries e ON e.id = f.entry_id
+              FROM hits h
+              JOIN entries e ON e.id = h.entry_id
               JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
-              JOIN senses s ON s.entry_id = e.id
-              WHERE f.gloss_vi MATCH ?2
-              GROUP BY e.id
             )
-            SELECT id, simplified, traditional, pinyin, hsk, gloss, pack_id
-            FROM ranked WHERE rn = 1
+            SELECT r.id, r.simplified, r.traditional, r.pinyin, r.hsk,
+                   (SELECT GROUP_CONCAT(s.gloss_vi, ' · ') FROM senses s WHERE s.entry_id = r.id) AS gloss,
+                   r.pack_id
+            FROM ranked r WHERE r.rn = 1
             LIMIT ?1
         "#;
         let fts_hits = (|| -> Result<Vec<SearchHit>, String> {
@@ -369,7 +519,10 @@ impl Db {
         }
         let like = format!("%{q}%");
         let sql2 = LOOKUP_SQL
-            .replace("{where}", "s.gloss_vi LIKE ?2")
+            .replace(
+                "{where}",
+                "EXISTS (SELECT 1 FROM senses s WHERE s.entry_id = e.id AND s.gloss_vi LIKE ?2)",
+            )
             .replace("{order}", "LENGTH(simplified), id");
         let mut stmt2 = self.conn.prepare(&sql2).map_err(|e| e.to_string())?;
         let rows = stmt2
@@ -553,40 +706,66 @@ impl Db {
     }
 
     pub fn lookup_word(&self, word: &str) -> Option<(i64, String, String)> {
-        self.conn
-            .query_row(
-                "SELECT e.id, e.simplified, s.gloss_vi
+        let sql = "SELECT e.id, e.simplified, s.gloss_vi
                  FROM entries e
                  JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
                  JOIN senses s ON s.entry_id = e.id
                  WHERE e.simplified = ?1 OR e.traditional = ?1
                  ORDER BY p.priority DESC, s.ord
-                 LIMIT 1",
-                params![word],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
+                 LIMIT 1";
+        if let Some(hit) = self
+            .conn
+            .query_row(sql, params![word], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .ok()
+            .flatten()
+        {
+            return Some(hit);
+        }
+        let sql_ci = "SELECT e.id, e.simplified, s.gloss_vi
+                 FROM entries e
+                 JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+                 JOIN senses s ON s.entry_id = e.id
+                 WHERE (e.pack_id = 'en-vi' OR e.pinyin IS NULL)
+                   AND e.simplified = ?1 COLLATE NOCASE
+                 ORDER BY p.priority DESC, s.ord
+                 LIMIT 1";
+        self.conn
+            .query_row(sql_ci, params![word], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .ok()
             .flatten()
     }
 
     pub fn lookup_vi_to_zh(&self, phrase: &str) -> Option<SearchHit> {
+        self.lookup_vi(phrase, false)
+    }
+
+    pub fn lookup_vi_to_en(&self, phrase: &str) -> Option<SearchHit> {
+        self.lookup_vi(phrase, true)
+    }
+
+    fn lookup_vi(&self, phrase: &str, want_latin: bool) -> Option<SearchHit> {
         let like = format!("%{phrase}%");
-        self.conn
-            .query_row(
+        let mut stmt = self
+            .conn
+            .prepare(
                 "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, s.gloss_vi, e.pack_id
                  FROM senses s
                  JOIN entries e ON e.id = s.entry_id
                  JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
                  WHERE s.gloss_vi LIKE ?1
                  ORDER BY LENGTH(s.gloss_vi), p.priority DESC
-                 LIMIT 1",
-                params![like],
-                map_hit,
+                 LIMIT 40",
             )
-            .optional()
-            .ok()
-            .flatten()
+            .ok()?;
+        let rows = stmt.query_map(params![like], map_hit).ok()?;
+        for row in rows.flatten() {
+            if is_hanzi_query(&row.simplified) != want_latin {
+                return Some(row);
+            }
+        }
+        None
     }
 
     pub fn rebuild_fts(&self) -> Result<(), String> {
@@ -598,6 +777,22 @@ impl Db {
                         IFNULL(e.pinyin_num,''), GROUP_CONCAT(s.gloss_vi, ' '), e.id
                  FROM entries e JOIN senses s ON s.entry_id = e.id
                  JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+                 GROUP BY e.id",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn rebuild_user_fts(&self) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO fts_entries (simplified, traditional, pinyin_norm, pinyin_num, gloss_vi, entry_id)
+                 SELECT e.simplified, IFNULL(e.traditional,''), IFNULL(e.pinyin_norm,''),
+                        IFNULL(e.pinyin_num,''), GROUP_CONCAT(s.gloss_vi, ' '), e.id
+                 FROM entries e JOIN senses s ON s.entry_id = e.id
+                 JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+                 WHERE e.pack_id NOT IN ('core', 'en-vi')
                  GROUP BY e.id",
                 [],
             )
@@ -646,7 +841,134 @@ impl Db {
             .unwrap_or(0)
     }
 
+    pub fn list_review_queue(&self, due_only: bool) -> Result<Vec<SearchHit>, String> {
+        let sql = if due_only {
+            "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk,
+                    GROUP_CONCAT(s.gloss_vi, ' · '), e.pack_id
+             FROM favorites f
+             JOIN entries e ON e.id = f.entry_id
+             JOIN senses s ON s.entry_id = e.id
+             LEFT JOIN reviews r ON r.entry_id = e.id
+             WHERE r.entry_id IS NULL OR r.due_at <= datetime('now')
+             GROUP BY e.id
+             ORDER BY COALESCE(r.due_at, f.saved_at) ASC"
+        } else {
+            "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk,
+                    GROUP_CONCAT(s.gloss_vi, ' · '), e.pack_id
+             FROM favorites f
+             JOIN entries e ON e.id = f.entry_id
+             JOIN senses s ON s.entry_id = e.id
+             LEFT JOIN reviews r ON r.entry_id = e.id
+             GROUP BY e.id
+             ORDER BY COALESCE(r.due_at, f.saved_at) ASC"
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], map_hit).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn review_stats(&self) -> Result<ReviewStats, String> {
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let due: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM favorites f
+                 LEFT JOIN reviews r ON r.entry_id = f.entry_id
+                 WHERE r.entry_id IS NULL OR r.due_at <= datetime('now')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(ReviewStats { total, due })
+    }
+
+    pub fn grade_review(&self, entry_id: i64, grade: i64) -> Result<(), String> {
+        let exists: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM favorites WHERE entry_id = ?1",
+                params![entry_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if exists == 0 {
+            return Err("Từ này chưa nằm trong sổ từ.".into());
+        }
+        let grade = grade.clamp(1, 3);
+        let row = self
+            .conn
+            .query_row(
+                "SELECT ease, interval_days, reps, lapses FROM reviews WHERE entry_id = ?1",
+                params![entry_id],
+                |r| {
+                    Ok((
+                        r.get::<_, f64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let (mut ease, mut interval, mut reps, mut lapses) = row.unwrap_or((2.5, 0, 0, 0));
+        let now = Utc::now();
+        let due_at = match grade {
+            1 => {
+                lapses += 1;
+                reps = 0;
+                interval = 0;
+                ease = (ease - 0.2).max(1.3);
+                (now + Duration::minutes(10)).format("%Y-%m-%d %H:%M:%S").to_string()
+            }
+            2 => {
+                ease = (ease - 0.15).max(1.3);
+                interval = if reps == 0 {
+                    1
+                } else {
+                    ((interval as f64) * 1.2).round().max(1.0) as i64
+                };
+                reps += 1;
+                (now + Duration::days(interval)).format("%Y-%m-%d %H:%M:%S").to_string()
+            }
+            _ => {
+                interval = match reps {
+                    0 => 1,
+                    1 => 3,
+                    _ => ((interval as f64) * ease).round().max(1.0) as i64,
+                };
+                reps += 1;
+                (now + Duration::days(interval)).format("%Y-%m-%d %H:%M:%S").to_string()
+            }
+        };
+        let last = now.format("%Y-%m-%d %H:%M:%S").to_string();
+        self.conn
+            .execute(
+                "INSERT INTO reviews (entry_id, ease, interval_days, reps, lapses, due_at, last_reviewed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(entry_id) DO UPDATE SET
+                   ease = excluded.ease,
+                   interval_days = excluded.interval_days,
+                   reps = excluded.reps,
+                   lapses = excluded.lapses,
+                   due_at = excluded.due_at,
+                   last_reviewed_at = excluded.last_reviewed_at",
+                params![entry_id, ease, interval, reps, lapses, due_at, last],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn clear_favorites(&self) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM reviews WHERE entry_id IN (SELECT entry_id FROM favorites)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
         self.conn.execute("DELETE FROM favorites", []).map_err(|e| e.to_string())?;
         Ok(())
     }
