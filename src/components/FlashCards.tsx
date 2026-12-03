@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReviewDir, SearchHit } from "../lib/types";
 import { isLatinHead } from "../lib/types";
+import Icon from "./Icon";
 
 type Grade = 1 | 2 | 3;
 
@@ -114,7 +115,8 @@ export default function FlashCards({ cards, script, direction, onGrade, onExit, 
       <section className="flash">
         <header className="toolbar">
           <strong>Đã ôn xong</strong>
-          <button type="button" onClick={onExit}>
+          <button type="button" className="push" onClick={onExit}>
+            <Icon name="book" />
             Về sổ từ
           </button>
         </header>
@@ -144,9 +146,11 @@ export default function FlashCards({ cards, script, direction, onGrade, onExit, 
                 setFlipped(false);
               }}
             >
+              <Icon name="rotate" />
               Ôn lại từ đầu
             </button>
             <button type="button" className="primary" onClick={onExit}>
+              <Icon name="book" />
               Về sổ từ
             </button>
           </div>
@@ -168,7 +172,8 @@ export default function FlashCards({ cards, script, direction, onGrade, onExit, 
             Hiện pinyin mặt trước
           </label>
         )}
-        <button type="button" onClick={onExit}>
+        <button type="button" className="push" onClick={onExit}>
+          <Icon name="x" />
           Thoát
         </button>
       </header>
@@ -200,14 +205,17 @@ export default function FlashCards({ cards, script, direction, onGrade, onExit, 
       </div>
       <div className="flash-actions grades">
         <button type="button" className="grade again" disabled={!flipped || busy} onClick={() => void grade(1)}>
+          <Icon name="rotate" />
           Chưa nhớ
           <kbd>1</kbd>
         </button>
         <button type="button" className="grade hard" disabled={!flipped || busy} onClick={() => void grade(2)}>
+          <Icon name="minus" />
           Tạm nhớ
           <kbd>2</kbd>
         </button>
         <button type="button" className="grade good" disabled={!flipped || busy} onClick={() => void grade(3)}>
+          <Icon name="check" />
           Nhớ rõ
           <kbd>3</kbd>
         </button>
@@ -215,6 +223,7 @@ export default function FlashCards({ cards, script, direction, onGrade, onExit, 
       <p className="flash-hint">
         Còn {remaining} thẻ.{" "}
         <button type="button" className="linkish" onClick={() => onOpenEntry(card.id)}>
+          <Icon name="book" />
           Xem mục từ
         </button>
       </p>

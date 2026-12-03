@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api } from "../lib/api";
+import Icon from "./Icon";
 
 type ExampleDraft = { zh: string; vi: string };
 
@@ -124,19 +125,23 @@ export default function AddEntry({ onStatus, onSaved }: Props) {
             />
             <button
               type="button"
-              className="ghost"
+              className="icon-btn ghost"
+              aria-label="Xóa ví dụ"
+              title="Xóa ví dụ"
               onClick={() => setExamples(examples.length === 1 ? [emptyExample()] : examples.filter((_, j) => j !== i))}
             >
-              Xoá
+              <Icon name="trash" />
             </button>
           </div>
         ))}
         <button type="button" className="ghost" onClick={() => setExamples([...examples, emptyExample()])}>
+          <Icon name="plus" />
           Thêm ví dụ
         </button>
       </div>
       <div className="wide">
         <button type="submit" className="primary" disabled={busy}>
+          <Icon name="plus" />
           {busy ? "Đang lưu…" : "Thêm từ"}
         </button>
       </div>

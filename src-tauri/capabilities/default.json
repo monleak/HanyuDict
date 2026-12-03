@@ -5,6 +5,11 @@
   "windows": ["main", "capture-0", "capture-1", "capture-2", "capture-3", "capture-4", "capture-5", "capture-6", "capture-7"],
   "permissions": [
     "core:default",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-is-maximized",
     "opener:default",
     "dialog:default",
     "fs:default",

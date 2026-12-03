@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import Icon from "./Icon";
 import { recognizeStrokes, type Stroke } from "../lib/hanzi";
 
 type Props = {
@@ -123,8 +124,8 @@ export default function InkPad({ onPick, onClose }: Props) {
           <strong>Vẽ chữ Hán</strong>
           <p>Vẽ từng chữ bằng chuột hoặc bút. Chọn ứng viên để tra.</p>
         </div>
-        <button className="ghost" onClick={onClose} type="button">
-          Đóng
+        <button className="icon-btn ghost" onClick={onClose} type="button" aria-label="Đóng" title="Đóng">
+          <Icon name="x" />
         </button>
       </div>
       <canvas
@@ -139,9 +140,11 @@ export default function InkPad({ onPick, onClose }: Props) {
       />
       <div className="ink-actions">
         <button type="button" onClick={undo}>
+          <Icon name="undo" />
           Xóa nét
         </button>
         <button type="button" onClick={clearAll}>
+          <Icon name="eraser" />
           Xóa hết
         </button>
         {busy && <span className="muted">Đang nhận dạng…</span>}

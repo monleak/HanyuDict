@@ -3,6 +3,7 @@ import { api } from "../lib/api";
 import type { ReviewDir, ReviewStats, SearchHit } from "../lib/types";
 import { isLatinHead } from "../lib/types";
 import FlashCards from "./FlashCards";
+import Icon from "./Icon";
 
 type Props = {
   favorites: SearchHit[];
@@ -80,13 +81,16 @@ export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: P
           <input type="checkbox" checked={dueOnly} onChange={(e) => setDueOnly(e.target.checked)} />
           Chỉ thẻ đến hạn
         </label>
-        <button type="button" className={dir === "zh-vi" ? "primary" : ""} onClick={() => setDir("zh-vi")}>
-          Hán → Việt
-        </button>
-        <button type="button" className={dir === "vi-zh" ? "primary" : ""} onClick={() => setDir("vi-zh")}>
-          Việt → Hán
-        </button>
+        <div className="seg" role="group" aria-label="Chiều ôn">
+          <button type="button" aria-pressed={dir === "zh-vi"} onClick={() => setDir("zh-vi")}>
+            Hán <Icon name="arrowRight" /> Việt
+          </button>
+          <button type="button" aria-pressed={dir === "vi-zh"} onClick={() => setDir("vi-zh")}>
+            Việt <Icon name="arrowRight" /> Hán
+          </button>
+        </div>
         <button type="button" className="primary" disabled={favorites.length === 0} onClick={() => void start()}>
+          <Icon name="play" />
           Ôn tập
         </button>
       </header>

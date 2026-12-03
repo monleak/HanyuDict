@@ -14,7 +14,9 @@ import {
 import type { AppInfo, EntryDetail, HistoryItem, PackInfo, SearchHit, Tab, TranslateDir, TranslateSegment } from "./lib/types";
 import { isLatinHead } from "./lib/types";
 import AddEntry from "./components/AddEntry";
+import Icon from "./components/Icon";
 import InkPad from "./components/InkPad";
+import TitleBar from "./components/TitleBar";
 import Wordbook from "./components/Wordbook";
 import "./index.css";
 
@@ -436,16 +438,29 @@ function App() {
   const nav = useMemo(
     () =>
       [
-        ["search", "Tra từ"],
-        ["translate", "Dịch"],
-        ["favorites", "Sổ từ"],
-        ["packs", "Gói dữ liệu"],
-        ["settings", "Cài đặt"],
+        ["search", "Tra từ", "search"],
+        ["translate", "Dịch", "swap"],
+        ["favorites", "Sổ từ", "book"],
+        ["packs", "Gói dữ liệu", "package"],
+        ["settings", "Cài đặt", "sliders"],
       ] as const,
     [],
   );
 
+  const screen =
+    tab === "search"
+      ? "Tra từ"
+      : tab === "translate"
+        ? "Dịch"
+        : tab === "favorites"
+          ? "Sổ từ"
+          : tab === "packs"
+            ? "Gói dữ liệu"
+            : "Cài đặt";
+
   return (
+    <div className="app-frame">
+    <TitleBar screen={screen} />
     <div className={`shell ${ink ? "with-ink" : ""}`}>
       {booting && (
         <div className="boot-mask">
@@ -465,17 +480,14 @@ function App() {
             <small>Từ điển Trung–Việt</small>
           </div>
         </div>
-        {nav.map(([id, label]) => (
+        {nav.map(([id, label, icon]) => (
           <button key={id} className={tab === id ? "nav on" : "nav"} type="button" onClick={() => setTab(id)}>
+            <Icon name={icon} />
             {label}
           </button>
         ))}
-        <button className="nav" type="button" onClick={() => setInk((v) => !v)}>
-          Vẽ tay
-          <kbd>Ctrl+H</kbd>
-        </button>
         <div className="side-foot">
-          <span>Offline</span>
+          <span className="status-line"><i className="status-pip" /> Offline</span>
           <span>{info ? `${info.entryCount.toLocaleString("vi-VN")} mục` : "…"}</span>
         </div>
       </nav>
@@ -484,14 +496,18 @@ function App() {
         {tab === "search" && (
           <>
             <header className="toolbar">
-              <input
-                ref={searchRef}
-                value={query}
-                onChange={(e) => onQuery(e.target.value)}
-                placeholder="Gõ chữ Hán, pinyin, tiếng Anh hoặc nghĩa tiếng Việt…"
-                autoFocus
-                disabled={booting}
-              />
+              <label className="search-field">
+                <Icon name="search" />
+                <input
+                  ref={searchRef}
+                  value={query}
+                  onChange={(e) => onQuery(e.target.value)}
+                  placeholder="Gõ chữ Hán, pinyin, tiếng Anh hoặc nghĩa tiếng Việt…"
+                  aria-label="Tra từ"
+                  autoFocus
+                  disabled={booting}
+                />
+              </label>
               <button
                 type="button"
                 onClick={async () => {
@@ -499,6 +515,7 @@ function App() {
                   onQuery(next);
                 }}
               >
+                <span className="script-mark">简</span>
                 Giản
               </button>
               <button
@@ -508,15 +525,19 @@ function App() {
                   onQuery(next);
                 }}
               >
+                <span className="script-mark">繁</span>
                 Phồn
               </button>
               <button type="button" className="primary" onClick={() => setInk(true)}>
+                <Icon name="pen" />
                 Vẽ tay
               </button>
               <button type="button" onClick={() => void onCapture()} disabled={booting}>
-                Chụp{captureShortcut ? <> <kbd>{captureShortcut}</kbd></> : null}
+                <Icon name="camera" />
+                Chụp{captureShortcut ? <kbd>{captureShortcut}</kbd> : null}
               </button>
               <button type="button" onClick={() => void pasteClipboard()} disabled={booting}>
+                <Icon name="clipboard" />
                 Dán ảnh
               </button>
             </header>
@@ -547,6 +568,7 @@ function App() {
                           setHistory([]);
                         }}
                       >
+                        <Icon name="trash" />
                         Xóa lịch sử
                       </button>
                     )}
@@ -596,7 +618,13 @@ function App() {
                         ))}
                       </div>
                     )}
-                    <button type="button" className={entry.favorite ? "primary" : ""} onClick={() => void onFav()}>
+                    <button
+                      type="button"
+                      className={entry.favorite ? "" : "primary"}
+                      aria-pressed={entry.favorite}
+                      onClick={() => void onFav()}
+                    >
+                      <Icon name={entry.favorite ? "bookmarkOn" : "bookmark"} />
                       {entry.favorite ? "Đã lưu" : "Lưu vào sổ từ"}
                     </button>
                   </>
@@ -609,19 +637,22 @@ function App() {
         {tab === "translate" && (
           <div className="translate">
             <div className="toolbar">
-              <button type="button" className={dir === "zh-vi" ? "primary" : ""} onClick={() => setDir("zh-vi")}>
-                Trung → Việt
-              </button>
-              <button type="button" className={dir === "vi-zh" ? "primary" : ""} onClick={() => setDir("vi-zh")}>
-                Việt → Trung
-              </button>
-              <button type="button" className={dir === "en-vi" ? "primary" : ""} onClick={() => setDir("en-vi")}>
-                Anh → Việt
-              </button>
-              <button type="button" className={dir === "vi-en" ? "primary" : ""} onClick={() => setDir("vi-en")}>
-                Việt → Anh
-              </button>
-              <button type="button" className="primary" onClick={() => void doTranslate()}>
+              <div className="seg" role="group" aria-label="Chiều dịch">
+                <button type="button" aria-pressed={dir === "zh-vi"} onClick={() => setDir("zh-vi")}>
+                  Trung <Icon name="arrowRight" /> Việt
+                </button>
+                <button type="button" aria-pressed={dir === "vi-zh"} onClick={() => setDir("vi-zh")}>
+                  Việt <Icon name="arrowRight" /> Trung
+                </button>
+                <button type="button" aria-pressed={dir === "en-vi"} onClick={() => setDir("en-vi")}>
+                  Anh <Icon name="arrowRight" /> Việt
+                </button>
+                <button type="button" aria-pressed={dir === "vi-en"} onClick={() => setDir("vi-en")}>
+                  Việt <Icon name="arrowRight" /> Anh
+                </button>
+              </div>
+              <button type="button" className="primary push" onClick={() => void doTranslate()}>
+                <Icon name="swap" />
                 Dịch
               </button>
             </div>
@@ -691,15 +722,19 @@ function App() {
             </p>
             <div className="toolbar">
               <button type="button" className="primary" onClick={() => void onImport()}>
+                <Icon name="filePlus" />
                 Thêm gói…
               </button>
               <button type="button" onClick={() => void onScan()}>
+                <Icon name="scan" />
                 Quét thư mục packs
               </button>
               <button type="button" onClick={() => void onTemplate("json")}>
+                <Icon name="braces" />
                 Mẫu JSON…
               </button>
               <button type="button" onClick={() => void onTemplate("csv")}>
+                <Icon name="table" />
                 Mẫu CSV…
               </button>
             </div>
@@ -739,6 +774,7 @@ function App() {
                         Bật
                       </label>
                       <button type="button" onClick={() => void onExport(p.id)}>
+                        <Icon name="upload" />
                         Xuất
                       </button>
                       {p.id !== "core" && p.id !== "en-vi" && (
@@ -751,6 +787,7 @@ function App() {
                             })
                           }
                         >
+                          <Icon name="trash" />
                           Gỡ
                         </button>
                       )}
@@ -776,12 +813,15 @@ function App() {
               <span>Phím chụp màn hình</span>
               <strong>{recordingShortcut ? "Nhấn tổ hợp phím…" : captureShortcut || "Đang tắt"}</strong>
               <button type="button" onClick={() => setRecordingShortcut(true)}>
+                <Icon name="keyboard" />
                 Đặt phím
               </button>
               <button type="button" onClick={() => void applyShortcut(DEFAULT_CAPTURE_SHORTCUT)}>
+                <Icon name="rotate" />
                 Mặc định
               </button>
               <button type="button" onClick={() => void applyShortcut("")}>
+                <Icon name="power" />
                 Tắt
               </button>
             </div>
@@ -795,6 +835,7 @@ function App() {
             </p>
             <div className="toolbar">
               <button type="button" onClick={() => void api.openDataDir()}>
+                <Icon name="folder" />
                 Mở thư mục dữ liệu
               </button>
               <button
@@ -805,6 +846,7 @@ function App() {
                   showStatus("Đã xóa lịch sử.");
                 }}
               >
+                <Icon name="trash" />
                 Xóa lịch sử
               </button>
               <button
@@ -815,6 +857,7 @@ function App() {
                   showStatus("Đã xóa sổ từ.");
                 }}
               >
+                <Icon name="trash" />
                 Xóa sổ từ
               </button>
             </div>
@@ -840,6 +883,7 @@ function App() {
           }}
         />
       )}
+    </div>
     </div>
   );
 }
