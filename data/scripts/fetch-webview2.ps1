@@ -14,7 +14,13 @@ New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 Write-Host "Looking up latest WebView2 Fixed Version (x64)..."
-$headers = @{ "User-Agent" = "HanyuDict-build" }
+$headers = @{
+  "User-Agent" = "HanyuDict-build"
+  "Accept"     = "application/vnd.github+json"
+}
+if ($env:GITHUB_TOKEN) {
+  $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN"
+}
 $release = Invoke-RestMethod -Uri "https://api.github.com/repos/westinyang/WebView2RuntimeArchive/releases/latest" -Headers $headers
 $asset = $release.assets | Where-Object { $_.name -like "Microsoft.WebView2.FixedVersionRuntime.*.x64.cab" } | Select-Object -First 1
 if (-not $asset) {
@@ -25,8 +31,15 @@ $cabPath = Join-Path $CacheDir $asset.name
 if (-not (Test-Path $cabPath) -or (Get-Item $cabPath).Length -lt 1MB) {
   $mb = [math]::Round($asset.size / 1MB)
   Write-Host "Downloading $($asset.name) ($mb MB). Build PC needs internet this once..."
-  if (Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue) {
-    Start-BitsTransfer -Source $asset.browser_download_url -Destination $cabPath
+  $ProgressPreference = "SilentlyContinue"
+  $useBits = -not $env:GITHUB_ACTIONS -and (Get-Command Start-BitsTransfer -ErrorAction SilentlyContinue)
+  if ($useBits) {
+    try {
+      Start-BitsTransfer -Source $asset.browser_download_url -Destination $cabPath -ErrorAction Stop
+    } catch {
+      Write-Host "BITS failed, using Invoke-WebRequest."
+      Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $cabPath -UseBasicParsing
+    }
   } else {
     Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $cabPath -UseBasicParsing
   }

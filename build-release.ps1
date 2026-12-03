@@ -184,5 +184,9 @@ Write-Host ""
 Write-Host "May kia: giai nen zip, roi mo HanyuDict.exe"
 Write-Host ""
 
-Start-Process explorer.exe -ArgumentList $release
+if ($env:GITHUB_ACTIONS -eq "true") {
+  Write-Host "GitHub Actions: khong mo Explorer."
+} else {
+  Start-Process explorer.exe -ArgumentList $release
+}
 exit 0

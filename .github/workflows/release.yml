@@ -1,0 +1,128 @@
+# Build the portable Windows release (HanyuDict.exe + dictionary + WebView2)
+# and publish it when a version tag is pushed.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows exe
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: hanyudict-windows
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download dictionary sources
+        run: |
+          $ErrorActionPreference = "Stop"
+          $raw = "data\raw"
+          New-Item -ItemType Directory -Force -Path "$raw\hsk" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$raw\tatoeba" | Out-Null
+
+          $cvdict = Join-Path $raw "CVDICT.u8"
+          if (-not (Test-Path $cvdict)) {
+            Write-Host "Downloading CVDICT.u8..."
+            curl.exe -fL --retry 3 -o $cvdict "https://raw.githubusercontent.com/ph0ngp/CVDICT/main/CVDICT.u8"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download CVDICT.u8" }
+          }
+          if ((Get-Item $cvdict).Length -lt 1MB) { throw "CVDICT.u8 looks invalid." }
+
+          1..6 | ForEach-Object {
+            $dest = Join-Path $raw "hsk\hsk$_.json"
+            if (-not (Test-Path $dest)) {
+              Write-Host "Downloading HSK $_..."
+              $url = "https://raw.githubusercontent.com/drkameleon/complete-hsk-vocabulary/main/wordlists/exclusive/old/$_.json"
+              curl.exe -fL --retry 3 -o $dest $url
+              if ($LASTEXITCODE -ne 0) { throw "Failed to download HSK $_" }
+            }
+          }
+
+          $cmn = Join-Path $raw "tatoeba\Tatoeba.cmn-vi.cmn"
+          $vi = Join-Path $raw "tatoeba\Tatoeba.cmn-vi.vi"
+          if (-not (Test-Path $cmn) -or -not (Test-Path $vi)) {
+            Write-Host "Downloading Tatoeba cmn-vi..."
+            $zip = Join-Path $env:RUNNER_TEMP "cmn-vi.txt.zip"
+            curl.exe -fL --retry 3 -o $zip "https://object.pouta.csc.fi/OPUS-Tatoeba/v2023-04-12/moses/cmn-vi.txt.zip"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download Tatoeba" }
+            tar.exe -xf $zip -C (Join-Path $raw "tatoeba") "Tatoeba.cmn-vi.cmn" "Tatoeba.cmn-vi.vi"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract Tatoeba" }
+          }
+
+      - name: Build portable exe
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass
+          .\build-release.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Name release zip
+        id: artifact
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          }
+          $name = "HanyuDict-$version-windows-x64.zip"
+          Copy-Item "release\HanyuDict.zip" "release\$name" -Force
+          $utf8 = New-Object System.Text.UTF8Encoding $false
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "name=$name`n", $utf8)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`n", $utf8)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: release/${{ steps.artifact.outputs.name }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: HanyuDict ${{ steps.artifact.outputs.version }}
+          files: release/${{ steps.artifact.outputs.name }}
+          body: |
+            Bản portable Windows 10/11 64-bit.
+
+            1. Tải file zip.
+            2. Giải nén.
+            3. Mở `HanyuDict.exe`.
+
+            Không cần cài đặt. Máy đích không cần mạng để chạy.
