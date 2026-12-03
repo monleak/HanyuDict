@@ -9,16 +9,20 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "build:dict": "python data/scripts/build_core.py",
-    "download:mt": "powershell -ExecutionPolicy Bypass -File data/scripts/download_mt_models.ps1"
+    "download:mt": "powershell -ExecutionPolicy Bypass -File data/scripts/download_mt_models.ps1",
+    "download:ocr": "powershell -ExecutionPolicy Bypass -File data/scripts/download_ocr.ps1"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
     "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-clipboard-manager": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.7.2",
     "@tauri-apps/plugin-fs": "^2.5.1",
+    "@tauri-apps/plugin-global-shortcut": "^2.4.1",
     "@tauri-apps/plugin-opener": "^2",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "tesseract.js": "^7.0.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

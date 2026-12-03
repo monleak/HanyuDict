@@ -29,9 +29,10 @@ src-tauri/webview2-cache/
 data/raw/
 src-tauri/resources/core.sqlite
 
-# Offline neural models & ONNX WASM (download/copy at build time)
+# Offline neural models, ONNX WASM, OCR runtime (download/copy at build time)
 public/models/
 public/ort/
+public/ocr/
 
 # Python
 __pycache__/

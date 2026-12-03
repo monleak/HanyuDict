@@ -26,6 +26,10 @@ Gói bundled `en-vi` do HanyuDict biên soạn: từ vựng Anh–Việt thông 
 
 - OPUS-MT (Helsinki-NLP) `opus-mt-zh-en`, `opus-mt-en-vi`, `opus-mt-vi-en`, `opus-mt-en-zh`, bản ONNX quantized [Xenova](https://huggingface.co/Xenova) / Transformers.js. Dịch ZH↔VI đi qua tiếng Anh (pivot).
 
+## Nhận dạng chữ trên ảnh
+
+- **Tesseract** `chi_sim` traineddata — [tesseract-ocr/tessdata](https://github.com/tesseract-ocr/tessdata), Apache-2.0.
+
 ## Font
 
 - Noto Sans SC (SIL OFL) — Google / Adobe.

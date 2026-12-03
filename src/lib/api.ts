@@ -42,4 +42,6 @@ export const api = {
   settings: () => invoke<Record<string, string>>("get_settings"),
   setSetting: (key: string, value: string) => invoke<void>("set_setting", { key, value }),
   openDataDir: () => invoke<void>("open_data_dir"),
+  startCapture: () => invoke<void>("start_capture"),
+  bindCaptureShortcut: (shortcut: string) => invoke<void>("bind_capture_shortcut", { shortcut }),
 };

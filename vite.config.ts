@@ -21,6 +21,10 @@ export default defineConfig(async () => ({
           stdio: "inherit",
           cwd: root,
         });
+        spawnSync(process.execPath, [path.join(root, "data/scripts/copy-ocr-runtime.mjs")], {
+          stdio: "inherit",
+          cwd: root,
+        });
       },
     },
   ],

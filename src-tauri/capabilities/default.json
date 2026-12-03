@@ -2,11 +2,12 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the main window",
-  "windows": ["main"],
+  "windows": ["main", "capture-0", "capture-1", "capture-2", "capture-3", "capture-4", "capture-5", "capture-6", "capture-7"],
   "permissions": [
     "core:default",
     "opener:default",
     "dialog:default",
-    "fs:default"
+    "fs:default",
+    "clipboard-manager:allow-read-image"
   ]
 }

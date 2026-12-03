@@ -1,3 +1,4 @@
+mod capture;
 mod db;
 mod packs;
 mod translate;
@@ -258,10 +259,19 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             app.manage(AppState {
                 db: Mutex::new(None),
             });
+            app.manage(capture::CaptureStore::default());
+            app.handle().plugin(
+                tauri_plugin_global_shortcut::Builder::new()
+                    .with_handler(|app, _shortcut, event| {
+                        capture::handle_shortcut(app, event.state);
+                    })
+                    .build(),
+            )?;
             let handle = app.handle().clone();
             std::thread::Builder::new()
                 .name("open-db".into())
@@ -307,7 +317,11 @@ pub fn run() {
             set_setting,
             scan_packs,
             open_data_dir,
-            clear_favorites
+            clear_favorites,
+            capture::start_capture,
+            capture::end_capture,
+            capture::capture_snapshot,
+            capture::bind_capture_shortcut
         ])
         .run(tauri::generate_context!())
         .expect("error while running HanyuDict");

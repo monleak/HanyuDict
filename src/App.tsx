@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { readImage } from "@tauri-apps/plugin-clipboard-manager";
 import { api } from "./lib/api";
+import { blobFromRgba, hasHanzi, preloadOcr, recognizeHanzi } from "./lib/ocr";
 import { neuralAvailable, neuralTranslate } from "./lib/neural";
+import {
+  DEFAULT_CAPTURE_SHORTCUT,
+  eventToAccelerator,
+  isModifierCode,
+  isReservedShortcut,
+} from "./lib/shortcut";
 import type { AppInfo, EntryDetail, HistoryItem, PackInfo, SearchHit, Tab, TranslateDir, TranslateSegment } from "./lib/types";
 import { isLatinHead } from "./lib/types";
 import AddEntry from "./components/AddEntry";
@@ -27,6 +35,9 @@ function App() {
   const [favorites, setFavorites] = useState<SearchHit[]>([]);
   const [packs, setPacks] = useState<PackInfo[]>([]);
   const [status, setStatus] = useState<string | null>(null);
+  const [shotPreview, setShotPreview] = useState<string | null>(null);
+  const [captureShortcut, setCaptureShortcut] = useState(DEFAULT_CAPTURE_SHORTCUT);
+  const [recordingShortcut, setRecordingShortcut] = useState(false);
   const [src, setSrc] = useState("");
   const [dst, setDst] = useState("");
   const [neuralText, setNeuralText] = useState("");
@@ -43,6 +54,9 @@ function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const timer = useRef<number | null>(null);
   const searchGen = useRef(0);
+  const scriptRef = useRef(script);
+  scriptRef.current = script;
+  const recognizeRef = useRef<(blob: Blob) => void>(() => undefined);
 
   const loadSide = useCallback(async () => {
     try {
@@ -55,6 +69,15 @@ function App() {
       if (s.theme) {
         setTheme(s.theme);
         applyTheme(s.theme);
+      }
+      const shortcut = Object.prototype.hasOwnProperty.call(s, "capture_shortcut")
+        ? s.capture_shortcut
+        : DEFAULT_CAPTURE_SHORTCUT;
+      setCaptureShortcut(shortcut);
+      try {
+        await api.bindCaptureShortcut(shortcut);
+      } catch (e) {
+        showStatus(e instanceof Error ? e.message : String(e));
       }
     } catch {
       /* first paint */
@@ -71,6 +94,7 @@ function App() {
       setBooting(false);
       setBootError(null);
       await loadSide();
+      preloadOcr();
       void neuralAvailable().then(setHasNeural);
     }
 
@@ -130,6 +154,174 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  function showStatus(text: string | null, preview?: string | null) {
+    setShotPreview((prev) => {
+      if (prev && prev !== preview) URL.revokeObjectURL(prev);
+      return preview ?? null;
+    });
+    setStatus(text);
+  }
+
+  async function applyRecognized(blob: Blob) {
+    const preview = URL.createObjectURL(blob);
+    showStatus("Đang nhận chữ…", preview);
+    try {
+      let text = await recognizeHanzi(blob);
+      if (text) {
+        try {
+          text = await api.convert(text, scriptRef.current);
+        } catch {
+          /* giữ chuỗi đã dọn */
+        }
+      }
+      if (!hasHanzi(text)) {
+        showStatus("Không nhận ra chữ Hán trong ảnh.", preview);
+        return;
+      }
+      setTab("search");
+      setQuery(text);
+      const gen = ++searchGen.current;
+      const found = await api.search(text);
+      if (gen !== searchGen.current) return;
+      setHits(found);
+      showStatus(`Nhận được: ${text}`, preview);
+      const exact = found.filter((h) => h.simplified === text || h.traditional === text);
+      if (exact.length === 1) await openEntry(exact[0].id);
+    } catch (e) {
+      showStatus(e instanceof Error ? e.message : String(e), preview);
+    }
+  }
+
+  recognizeRef.current = (blob) => {
+    void applyRecognized(blob);
+  };
+
+  function b64ToBlob(b64: string): Blob {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: "image/png" });
+  }
+
+  async function pasteClipboard() {
+    try {
+      const image = await readImage();
+      const rgba = await image.rgba();
+      const { width, height } = await image.size();
+      if (!width || !height || rgba.byteLength < width * height * 4) {
+        showStatus("Bộ nhớ đệm không có ảnh.");
+        return;
+      }
+      recognizeRef.current(await blobFromRgba(rgba, width, height));
+    } catch {
+      showStatus("Bộ nhớ đệm không có ảnh.");
+    }
+  }
+
+  async function applyShortcut(next: string) {
+    const prev = captureShortcut;
+    try {
+      await api.bindCaptureShortcut(next);
+      await api.setSetting("capture_shortcut", next);
+      setCaptureShortcut(next);
+      showStatus(next ? `Phím chụp: ${next}` : "Đã tắt phím tắt chụp màn hình.");
+    } catch (e) {
+      setCaptureShortcut(prev);
+      showStatus(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function onCapture() {
+    try {
+      await api.startCapture();
+    } catch (e) {
+      showStatus(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  useEffect(() => {
+    let alive = true;
+    let unlistenCrop: (() => void) | undefined;
+    let unlistenFail: (() => void) | undefined;
+    void (async () => {
+      try {
+        const crop = await listen<string>("capture-crop", (e) => {
+          recognizeRef.current(b64ToBlob(e.payload));
+        });
+        const fail = await listen<string>("capture-error", (e) => {
+          showStatus(e.payload);
+        });
+        if (!alive) {
+          crop();
+          fail();
+          return;
+        }
+        unlistenCrop = crop;
+        unlistenFail = fail;
+      } catch {
+        /* ngoài Tauri */
+      }
+    })();
+    return () => {
+      alive = false;
+      unlistenCrop?.();
+      unlistenFail?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      const imageItem = items && Array.from(items).find((item) => item.type.startsWith("image/"));
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      const html = e.clipboardData?.getData("text/html") ?? "";
+      if (imageItem) {
+        const file = imageItem.getAsFile();
+        if (!file) return;
+        e.preventDefault();
+        recognizeRef.current(file);
+        return;
+      }
+      if (text.trim() || html) return;
+      e.preventDefault();
+      void pasteClipboard();
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, []);
+
+  useEffect(() => {
+    if (!recordingShortcut) return;
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingShortcut(false);
+        return;
+      }
+      if (e.repeat || isModifierCode(e.code)) return;
+      const acc = eventToAccelerator(e);
+      if (!acc) {
+        showStatus(
+          e.ctrlKey || e.altKey || e.shiftKey || e.metaKey
+            ? "Chỉ gán được chữ, số hoặc phím F."
+            : "Phím tắt cần có Ctrl, Alt hoặc Shift.",
+        );
+        setRecordingShortcut(false);
+        return;
+      }
+      if (isReservedShortcut(acc)) {
+        showStatus("Phím này đang dùng trong app.");
+        setRecordingShortcut(false);
+        return;
+      }
+      setRecordingShortcut(false);
+      void applyShortcut(acc);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [recordingShortcut, captureShortcut]);
+
   async function runSearch(q: string) {
     if (!q.trim()) {
       setHits([]);
@@ -142,7 +334,7 @@ function App() {
       setHits(hits);
     } catch (e) {
       if (gen !== searchGen.current) return;
-      setStatus(String(e));
+      showStatus(String(e));
     }
   }
 
@@ -158,7 +350,7 @@ function App() {
       setEntry(d);
       setHistory(await api.history());
     } catch (e) {
-      setStatus(String(e));
+      showStatus(String(e));
     }
   }
 
@@ -177,10 +369,10 @@ function App() {
     if (!path || Array.isArray(path)) return;
     try {
       const r = await api.importPack(path);
-      setStatus(`Đã thêm ${r.added} từ mới, bỏ qua ${r.skipped}`);
+      showStatus(`Đã thêm ${r.added} từ mới, bỏ qua ${r.skipped}`);
       setPacks(await api.packs());
     } catch (e) {
-      setStatus(String(e));
+      showStatus(String(e));
     }
   }
 
@@ -188,10 +380,10 @@ function App() {
     try {
       const reports = await api.scanPacks();
       const added = reports.reduce((n, r) => n + r.added, 0);
-      setStatus(reports.length ? `Quét xong: ${reports.length} file, thêm ${added} từ.` : "Thư mục packs trống.");
+      showStatus(reports.length ? `Quét xong: ${reports.length} file, thêm ${added} từ.` : "Thư mục packs trống.");
       setPacks(await api.packs());
     } catch (e) {
-      setStatus(String(e));
+      showStatus(String(e));
     }
   }
 
@@ -202,7 +394,7 @@ function App() {
     });
     if (!path) return;
     await api.exportPack(id, path);
-    setStatus("Đã xuất gói.");
+    showStatus("Đã xuất gói.");
   }
 
   async function onTemplate(kind: "json" | "csv") {
@@ -213,13 +405,13 @@ function App() {
     if (!path) return;
     try {
       await api.savePackTemplate(path, kind);
-      setStatus(
+      showStatus(
         kind === "csv"
           ? "Đã lưu mẫu CSV. Cột senses: nhiều nghĩa cách nhau bằng dấu |."
           : "Đã lưu mẫu JSON. Sửa file rồi dùng Thêm gói. Trường _huong_dan chỉ để đọc.",
       );
     } catch (e) {
-      setStatus(String(e));
+      showStatus(String(e));
     }
   }
 
@@ -237,7 +429,7 @@ function App() {
         setNeuralBusy(false);
       }
     } catch (e) {
-      setStatus(String(e));
+      showStatus(String(e));
       setNeuralBusy(false);
     }
   }
@@ -336,6 +528,12 @@ function App() {
               </button>
               <button type="button" className="primary" onClick={() => setInk(true)}>
                 Vẽ tay
+              </button>
+              <button type="button" onClick={() => void onCapture()} disabled={booting}>
+                Chụp{captureShortcut ? <> <kbd>{captureShortcut}</kbd></> : null}
+              </button>
+              <button type="button" onClick={() => void pasteClipboard()} disabled={booting}>
+                Dán ảnh
               </button>
             </header>
             <div className="split">
@@ -565,7 +763,7 @@ function App() {
                           onClick={() =>
                             void api.removePack(p.id).then(async () => {
                               setPacks(await api.packs());
-                              setStatus("Đã gỡ gói.");
+                              showStatus("Đã gỡ gói.");
                             })
                           }
                         >
@@ -598,6 +796,19 @@ function App() {
                 <option value="hant">Phồn thể</option>
               </select>
             </label>
+            <div className="shortcut-row">
+              <span>Phím chụp màn hình</span>
+              <strong>{recordingShortcut ? "Nhấn tổ hợp phím…" : captureShortcut || "Đang tắt"}</strong>
+              <button type="button" onClick={() => setRecordingShortcut(true)}>
+                Đặt phím
+              </button>
+              <button type="button" onClick={() => void applyShortcut(DEFAULT_CAPTURE_SHORTCUT)}>
+                Mặc định
+              </button>
+              <button type="button" onClick={() => void applyShortcut("")}>
+                Tắt
+              </button>
+            </div>
             <p className="muted">
               Lõi: {info?.coreName} (phiên bản {info?.coreVersion}). Cài bản app mới sẽ tự cập nhật lõi, giữ gói user /
               lịch sử / sổ từ.
@@ -615,7 +826,7 @@ function App() {
                 onClick={async () => {
                   await api.clearHistory();
                   setHistory([]);
-                  setStatus("Đã xóa lịch sử.");
+                  showStatus("Đã xóa lịch sử.");
                 }}
               >
                 Xóa lịch sử
@@ -625,7 +836,7 @@ function App() {
                 onClick={async () => {
                   await api.clearFavorites();
                   setFavorites([]);
-                  setStatus("Đã xóa sổ từ.");
+                  showStatus("Đã xóa sổ từ.");
                 }}
               >
                 Xóa sổ từ
@@ -635,8 +846,9 @@ function App() {
         )}
 
         {status && (
-          <div className="toast" onClick={() => setStatus(null)}>
-            {status}
+          <div className="toast" onClick={() => showStatus(null)}>
+            {shotPreview && <img className="toast-shot" src={shotPreview} alt="" />}
+            <span>{status}</span>
           </div>
         )}
       </main>
