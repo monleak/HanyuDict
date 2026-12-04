@@ -968,11 +968,11 @@ impl Db {
         Ok(())
     }
 
-    pub fn add_history(&self, query: &str, entry_id: Option<i64>) -> Result<(), String> {
+    fn prune_history(&self) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO history (query, entry_id, looked_up_at) VALUES (?1, ?2, datetime('now'))",
-                params![query, entry_id],
+                "DELETE FROM history WHERE looked_up_at < datetime('now', '-30 days')",
+                [],
             )
             .map_err(|e| e.to_string())?;
         self.conn
@@ -984,7 +984,18 @@ impl Db {
         Ok(())
     }
 
+    pub fn add_history(&self, query: &str, entry_id: Option<i64>) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO history (query, entry_id, looked_up_at) VALUES (?1, ?2, datetime('now'))",
+                params![query, entry_id],
+            )
+            .map_err(|e| e.to_string())?;
+        self.prune_history()
+    }
+
     pub fn list_history(&self) -> Result<Vec<HistoryItem>, String> {
+        self.prune_history()?;
         let mut stmt = self
             .conn
             .prepare(
@@ -1536,5 +1547,60 @@ mod gloss_override {
         assert!(!restored.gloss_corrected);
         assert_eq!(restored.original_senses[0].gloss_vi, "sai");
         assert_eq!(db.search("泵", 5).unwrap()[0].gloss, "sai");
+    }
+}
+
+#[cfg(test)]
+mod history_retention {
+    use super::*;
+
+    fn mem() -> Db {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entries (
+               id INTEGER PRIMARY KEY,
+               simplified TEXT NOT NULL
+             );
+             CREATE TABLE senses (
+               id INTEGER PRIMARY KEY,
+               entry_id INTEGER NOT NULL,
+               gloss_vi TEXT NOT NULL,
+               ord INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE history (
+               id INTEGER PRIMARY KEY,
+               query TEXT NOT NULL,
+               entry_id INTEGER,
+               looked_up_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        Db { conn }
+    }
+
+    #[test]
+    fn drops_lookups_older_than_30_days() {
+        let db = mem();
+        db.conn
+            .execute(
+                "INSERT INTO history (query, looked_up_at) VALUES ('cũ', datetime('now', '-31 days'))",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO history (query, looked_up_at) VALUES ('mới', datetime('now'))",
+                [],
+            )
+            .unwrap();
+
+        let items = db.list_history().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].query, "mới");
+        let left: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
     }
 }
