@@ -28,7 +28,7 @@ Gói bundled `en-vi` do HanyuDict biên soạn: từ vựng Anh–Việt thông 
 
 ## Nhận dạng chữ trên ảnh
 
-- **Tesseract** `chi_sim` traineddata — [tesseract-ocr/tessdata](https://github.com/tesseract-ocr/tessdata), Apache-2.0.
+- **PP-OCRv5 mobile** (phát hiện + nhận dạng chữ Trung, phồn thể, viết tay) — [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR), Apache-2.0. Bản ONNX chạy qua [@ocr-web/core](https://github.com/bent2685/ocr-web), MIT.
 
 ## Font
 

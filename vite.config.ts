@@ -21,10 +21,6 @@ export default defineConfig(async () => ({
           stdio: "inherit",
           cwd: root,
         });
-        spawnSync(process.execPath, [path.join(root, "data/scripts/copy-ocr-runtime.mjs")], {
-          stdio: "inherit",
-          cwd: root,
-        });
       },
     },
   ],
@@ -32,6 +28,18 @@ export default defineConfig(async () => ({
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors
+  resolve: {
+    alias: [
+      {
+        find: /^onnxruntime-web$/,
+        replacement: path.join(root, "node_modules/onnxruntime-web/dist/ort.webgpu.bundle.min.mjs"),
+      },
+      {
+        find: "onnxruntime-web/webgpu",
+        replacement: path.join(root, "node_modules/onnxruntime-web/dist/ort.webgpu.bundle.min.mjs"),
+      },
+    ],
+  },
   clearScreen: false,
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {

@@ -120,8 +120,8 @@ Write-Host "[3/5] Cai dependency npm..."
 & npm.cmd install
 if ($LASTEXITCODE -ne 0) { Fail "npm install that bai." }
 
-$ocr = Join-Path $PSScriptRoot "public\ocr\chi_sim.traineddata"
-$ocrOk = (Test-Path $ocr) -and ((Get-Item $ocr).Length -ge 1MB)
+$ocr = Join-Path $PSScriptRoot "public\ocr\ppocrv5_rec.onnx"
+$ocrOk = (Test-Path $ocr) -and ((Get-Item $ocr).Length -ge 8MB)
 if (-not $ocrOk) {
   Write-Host "      Tai du lieu nhan dang chu..."
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "data\scripts\download_ocr.ps1")
