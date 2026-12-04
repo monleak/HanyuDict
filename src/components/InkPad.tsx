@@ -141,7 +141,7 @@ export default function InkPad({ onPick, onClose }: Props) {
       <div className="ink-head">
         <div>
           <strong>Vẽ chữ Hán</strong>
-          <p>Vẽ từng chữ bằng chuột hoặc bút. Chọn ứng viên để tra.</p>
+          <p>Vẽ từng chữ. Chữ đã chọn được chèn vào ô tra từ.</p>
         </div>
         <button className="icon-btn ghost" onClick={onClose} type="button" aria-label="Đóng" title="Đóng">
           <Icon name="x" />

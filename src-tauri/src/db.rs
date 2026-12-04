@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tauri::{AppHandle, Manager};
 
 pub struct Db {
@@ -295,11 +296,27 @@ pub fn open_db(app: &AppHandle) -> Result<Db, String> {
     Ok(Db { conn })
 }
 
+fn is_cjk_char(c: char) -> bool {
+    let u = c as u32;
+    (0x3400..=0x9FFF).contains(&u) || (0xF900..=0xFAFF).contains(&u)
+}
+
 fn is_hanzi_query(q: &str) -> bool {
-    q.chars().any(|c| {
-        let u = c as u32;
-        (0x3400..=0x9FFF).contains(&u) || (0xF900..=0xFAFF).contains(&u)
-    })
+    q.chars().any(is_cjk_char)
+}
+
+fn is_cjk_punct(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '！' | '？' | '、' | '；' | '：'
+            | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』'
+            | '（' | '）' | '《' | '》' | '【' | '】'
+            | '…' | '—' | '–' | '～' | '·' | '．' | '‧' | '　'
+    )
+}
+
+fn trim_token(raw: &str) -> &str {
+    raw.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation() || is_cjk_punct(c))
 }
 
 fn looks_like_pinyin(q: &str) -> bool {
@@ -378,7 +395,7 @@ fn map_hit(row: &rusqlite::Row) -> rusqlite::Result<SearchHit> {
         traditional: row.get(2)?,
         pinyin: row.get(3)?,
         hsk: row.get(4)?,
-        gloss: row.get(5)?,
+        gloss: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
         pack_id: row.get(6)?,
     })
 }
@@ -391,8 +408,29 @@ impl Db {
         }
         let limit = limit.clamp(1, 80);
         if is_hanzi_query(q) {
-            return self.search_hanzi(q, limit);
+            let hits = self.search_hanzi(q, limit)?;
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+            return self.search_hanzi_sentence(q, limit);
         }
+        let hits = self.search_non_hanzi(q, limit)?;
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+        let pieces: Vec<String> = q
+            .split_whitespace()
+            .map(trim_token)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        if pieces.len() < 2 {
+            return Ok(hits);
+        }
+        self.lookup_tokens(&pieces, limit)
+    }
+
+    fn search_non_hanzi(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
         let latin = self.search_latin(q, limit)?;
         let pinyin = if looks_like_pinyin(q) {
             self.search_pinyin(q, limit)?
@@ -405,6 +443,85 @@ impl Db {
             vec![]
         };
         Ok(merge_hits(limit, [latin, pinyin, gloss]))
+    }
+
+    fn exact_word_hits(&self, word: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
+        let sql = LOOKUP_SQL
+            .replace("{where}", "(e.simplified = ?2 OR e.traditional = ?2)")
+            .replace("{order}", "CASE WHEN simplified = ?2 THEN 0 ELSE 1 END, id");
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit, word], map_hit)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    fn search_hanzi_sentence(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
+        static JIEBA: OnceLock<jieba_rs::Jieba> = OnceLock::new();
+        let jieba = JIEBA.get_or_init(jieba_rs::Jieba::new);
+        let mut tokens: Vec<String> = Vec::new();
+        for word in jieba.cut(q, false) {
+            let token = trim_token(word);
+            if token.is_empty() {
+                continue;
+            }
+            if token.chars().any(is_cjk_char) {
+                let known = self.exact_word_hits(token, 1)?;
+                if known.is_empty() {
+                    let chars: Vec<String> = token
+                        .chars()
+                        .filter(|c| is_cjk_char(*c))
+                        .map(|c| c.to_string())
+                        .collect();
+                    if chars.is_empty() {
+                        tokens.push(token.to_string());
+                    } else {
+                        tokens.extend(chars);
+                    }
+                } else {
+                    tokens.push(token.to_string());
+                }
+            } else if token.chars().any(|c| c.is_alphanumeric()) {
+                tokens.push(token.to_string());
+            }
+        }
+        if tokens.is_empty() {
+            return Ok(vec![]);
+        }
+        self.lookup_tokens(&tokens, limit)
+    }
+
+    fn lookup_tokens(&self, tokens: &[String], limit: i64) -> Result<Vec<SearchHit>, String> {
+        let mut primary = Vec::new();
+        let mut extra = Vec::new();
+        let mut seen = HashSet::new();
+        for token in tokens {
+            let hits = if is_hanzi_query(token) {
+                self.exact_word_hits(token, 6)?
+            } else {
+                self.search_non_hanzi(token, 6)?
+            };
+            let mut first = true;
+            for hit in hits {
+                if !seen.insert(hit.id) {
+                    continue;
+                }
+                if first {
+                    primary.push(hit);
+                    first = false;
+                } else {
+                    extra.push(hit);
+                }
+            }
+        }
+        let cap = (tokens.len() as i64).max(limit).min(120) as usize;
+        let extra_room = cap.saturating_sub(primary.len());
+        if extra_room > 0 {
+            primary.extend(extra.into_iter().take(extra_room));
+        } else if primary.len() > cap {
+            primary.truncate(cap);
+        }
+        Ok(primary)
     }
 
     fn search_latin(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
@@ -981,4 +1098,43 @@ pub fn copy_into_packs(dest_dir: &Path, src: &Path) -> Result<PathBuf, String> {
     let dest = dest_dir.join(name);
     fs::copy(src, &dest).map_err(|e| e.to_string())?;
     Ok(dest)
+}
+
+#[cfg(test)]
+mod search_sentence {
+    use super::*;
+
+    fn open_core() -> Db {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/core.sqlite");
+        let conn = Connection::open(&path).expect("core.sqlite");
+        Db { conn }
+    }
+
+    #[test]
+    fn sentence_lists_each_word() {
+        let hits = open_core().search("我今天去学校学习汉语", 50).unwrap();
+        let words: Vec<&str> = hits.iter().map(|h| h.simplified.as_str()).collect();
+        let want = ["我", "今天", "去", "学校", "学习", "汉语"];
+        let mut at = 0;
+        for word in &words {
+            if at < want.len() && *word == want[at] {
+                at += 1;
+            }
+        }
+        assert_eq!(at, want.len(), "{words:?}");
+    }
+
+    #[test]
+    fn punctuated_sentence_still_lists_words() {
+        let hits = open_core().search("你好，世界！", 20).unwrap();
+        let words: Vec<&str> = hits.iter().map(|h| h.simplified.as_str()).collect();
+        assert!(words.iter().any(|w| *w == "你好"), "{words:?}");
+        assert!(words.iter().any(|w| *w == "世界"), "{words:?}");
+    }
+
+    #[test]
+    fn single_word_stays_a_headword() {
+        let hits = open_core().search("你好", 20).unwrap();
+        assert!(hits.iter().any(|h| h.simplified == "你好"), "{hits:?}");
+    }
 }

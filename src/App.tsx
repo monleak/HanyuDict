@@ -20,6 +20,66 @@ import TitleBar from "./components/TitleBar";
 import Wordbook from "./components/Wordbook";
 import "./index.css";
 
+type ReadingHit = {
+  id: number;
+  pinyin?: string | null;
+  gloss: string;
+  hsk?: number | null;
+  packId: string;
+};
+
+type HitGroup = {
+  key: string;
+  simplified: string;
+  traditional?: string | null;
+  readings: ReadingHit[];
+};
+
+function groupSearchHits(hits: SearchHit[]): HitGroup[] {
+  const out: HitGroup[] = [];
+  const byHead = new Map<string, HitGroup>();
+  for (const hit of hits) {
+    const latin = isLatinHead(hit.simplified);
+    const key = latin ? `id:${hit.id}` : hit.simplified;
+    let group = latin ? undefined : byHead.get(key);
+    if (!group) {
+      group = {
+        key,
+        simplified: hit.simplified,
+        traditional: hit.traditional ?? null,
+        readings: [],
+      };
+      out.push(group);
+      if (!latin) byHead.set(key, group);
+    }
+    const pinyin = hit.pinyin?.trim() || "";
+    const same = group.readings.find((reading) => (reading.pinyin?.trim() || "") === pinyin);
+    if (same) {
+      if (hit.gloss && !same.gloss.split(" · ").includes(hit.gloss)) {
+        same.gloss = same.gloss ? `${same.gloss} · ${hit.gloss}` : hit.gloss;
+      }
+      if (same.hsk == null && hit.hsk) same.hsk = hit.hsk;
+    } else {
+      group.readings.push({
+        id: hit.id,
+        pinyin: hit.pinyin ?? null,
+        gloss: hit.gloss,
+        hsk: hit.hsk ?? null,
+        packId: hit.packId,
+      });
+    }
+    if (hit.traditional && (!group.traditional || group.traditional === group.simplified)) {
+      group.traditional = hit.traditional;
+    }
+  }
+  return out;
+}
+
+function sharedHsk(readings: ReadingHit[]): number | null {
+  const levels = [...new Set(readings.map((reading) => reading.hsk).filter((level): level is number => level != null))];
+  return levels.length === 1 ? levels[0] : null;
+}
+
 function App() {
   const [tab, setTab] = useState<Tab>("search");
   const [query, setQuery] = useState("");
@@ -46,8 +106,12 @@ function App() {
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const queryRef = useRef(query);
+  const caretRef = useRef<number | null>(null);
+  const pendingCaret = useRef<number | null>(null);
   const timer = useRef<number | null>(null);
   const searchGen = useRef(0);
+  queryRef.current = query;
   const scriptRef = useRef(script);
   scriptRef.current = script;
   const recognizeRef = useRef<(blob: Blob) => void>(() => undefined);
@@ -120,6 +184,18 @@ function App() {
   }, [loadSide]);
 
   useEffect(() => {
+    const pos = pendingCaret.current;
+    if (pos == null || tab !== "search") return;
+    const el = searchRef.current;
+    if (!el) return;
+    pendingCaret.current = null;
+    el.focus();
+    const p = Math.max(0, Math.min(pos, el.value.length));
+    el.setSelectionRange(p, p);
+    caretRef.current = p;
+  }, [query, tab]);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -152,6 +228,31 @@ function App() {
     setStatus(text);
   }
 
+  function rememberCaret(el: HTMLInputElement) {
+    caretRef.current = el.selectionStart ?? el.value.length;
+  }
+
+  function spliceQuery(extra: string): { next: string; caret: number } {
+    const el = searchRef.current;
+    const base = el?.value ?? queryRef.current;
+    let pos = base.length;
+    if (el && document.activeElement === el && el.selectionStart != null) {
+      pos = el.selectionStart;
+    } else if (el && caretRef.current != null) {
+      pos = Math.max(0, Math.min(caretRef.current, base.length));
+    }
+    const next = base.slice(0, pos) + extra + base.slice(pos);
+    return { next, caret: pos + extra.length };
+  }
+
+  function stageQuery(next: string, caret: number) {
+    pendingCaret.current = caret;
+    caretRef.current = caret;
+    setTab("search");
+    setQuery(next);
+    if (timer.current) window.clearTimeout(timer.current);
+  }
+
   async function applyRecognized(blob: Blob) {
     const preview = URL.createObjectURL(blob);
     showStatus("Đang nhận chữ…", preview);
@@ -168,14 +269,14 @@ function App() {
         showStatus("Không nhận ra chữ Hán trong ảnh.", preview);
         return;
       }
-      setTab("search");
-      setQuery(text);
+      const { next, caret } = spliceQuery(text);
+      stageQuery(next, caret);
       const gen = ++searchGen.current;
-      const found = await api.search(text);
+      const found = await api.search(next);
       if (gen !== searchGen.current) return;
       setHits(found);
       showStatus(`Nhận được: ${text}`, preview);
-      const exact = found.filter((h) => h.simplified === text || h.traditional === text);
+      const exact = found.filter((h) => h.simplified === next || h.traditional === next);
       if (exact.length === 1) await openEntry(exact[0].id);
     } catch (e) {
       showStatus(e instanceof Error ? e.message : String(e), preview);
@@ -269,6 +370,10 @@ function App() {
         const file = imageItem.getAsFile();
         if (!file) return;
         e.preventDefault();
+        const field = searchRef.current;
+        if (field && e.target === field && field.selectionStart != null) {
+          caretRef.current = field.selectionStart;
+        }
         recognizeRef.current(file);
         return;
       }
@@ -435,6 +540,18 @@ function App() {
       : entry.simplified
     : "";
 
+  const groups = useMemo(() => groupSearchHits(hits), [hits]);
+  const openGroup = entry ? groups.find((group) => group.readings.some((reading) => reading.id === entry.id)) : undefined;
+  const multiReadings = openGroup && openGroup.readings.length > 1 ? openGroup.readings : null;
+  const openHsk = multiReadings ? sharedHsk(multiReadings) : null;
+  const qTrim = query.trim();
+  const hanziCount = [...qTrim].filter((c) => /[\u3400-\u9FFF\uF900-\uFAFF]/.test(c)).length;
+  const sentenceBreak =
+    hanziCount >= 2 &&
+    hits.length > 0 &&
+    !hits.some((h) => h.simplified === qTrim || h.traditional === qTrim) &&
+    hits.every((h) => [...h.simplified].length < hanziCount);
+
   const nav = useMemo(
     () =>
       [
@@ -501,7 +618,12 @@ function App() {
                 <input
                   ref={searchRef}
                   value={query}
-                  onChange={(e) => onQuery(e.target.value)}
+                  onChange={(e) => {
+                    rememberCaret(e.target);
+                    onQuery(e.target.value);
+                  }}
+                  onSelect={(e) => rememberCaret(e.currentTarget)}
+                  onBlur={(e) => rememberCaret(e.currentTarget)}
                   placeholder="Gõ chữ Hán, pinyin, tiếng Anh hoặc nghĩa tiếng Việt…"
                   aria-label="Tra từ"
                   autoFocus
@@ -574,19 +696,43 @@ function App() {
                     )}
                   </div>
                 )}
-                {hits.map((h) => (
-                  <button
-                    key={h.id}
-                    className={entry?.id === h.id ? `hit on${isLatinHead(h.simplified) ? " latin" : ""}` : `hit${isLatinHead(h.simplified) ? " latin" : ""}`}
-                    type="button"
-                    onClick={() => void openEntry(h.id)}
-                  >
-                    <b>{script === "hant" ? h.traditional || h.simplified : h.simplified}</b>
-                    <i>{h.pinyin}</i>
-                    {h.hsk ? <em>HSK {h.hsk}</em> : h.packId === "en-vi" ? <em>EN–VI</em> : null}
-                    <span>{h.gloss}</span>
-                  </button>
-                ))}
+                {sentenceBreak && <p className="muted pad">Các từ trong câu</p>}
+                {groups.map((group) => {
+                  const head = script === "hant" ? group.traditional || group.simplified : group.simplified;
+                  const latin = isLatinHead(group.simplified);
+                  const selected = group.readings.some((reading) => reading.id === entry?.id);
+                  const hsk = sharedHsk(group.readings);
+                  const single = group.readings.length === 1 ? group.readings[0] : null;
+                  return (
+                    <button
+                      key={group.key}
+                      className={`hit${latin ? " latin" : ""}${single ? "" : " multi"}${selected ? " on" : ""}`}
+                      type="button"
+                      onClick={() => void openEntry(group.readings[0].id)}
+                    >
+                      <b>{head}</b>
+                      {single ? (
+                        <>
+                          <i>{single.pinyin}</i>
+                          {hsk ? <em>HSK {hsk}</em> : single.packId === "en-vi" ? <em>EN–VI</em> : null}
+                          <span>{single.gloss}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="reads">
+                            {group.readings.map((reading) => (
+                              <span className="read" key={reading.id}>
+                                <i>{reading.pinyin}</i>
+                                <span>{reading.gloss}</span>
+                              </span>
+                            ))}
+                          </span>
+                          {hsk ? <em>HSK {hsk}</em> : null}
+                        </>
+                      )}
+                    </button>
+                  );
+                })}
               </section>
               <section className="detail">
                 {!entry && <p className="muted">Chọn một mục từ để xem nghĩa.</p>}
@@ -598,16 +744,43 @@ function App() {
                         {script === "hant" ? `Giản thể: ${entry.simplified}` : `Phồn thể: ${entry.traditional}`}
                       </p>
                     )}
-                    <p className="py">{entry.pinyin}</p>
-                    <div className="meta">
-                      {entry.hsk ? <span>HSK {entry.hsk}</span> : null}
-                      <span>{entry.packName}</span>
-                    </div>
-                    <ol className="senses">
-                      {entry.senses.map((s, i) => (
-                        <li key={i}>{s.glossVi}</li>
-                      ))}
-                    </ol>
+                    {multiReadings ? (
+                      <>
+                        <div className="meta">
+                          {openHsk ? <span>HSK {openHsk}</span> : null}
+                          <span>{entry.packName}</span>
+                        </div>
+                        {multiReadings.map((reading) => {
+                          const senses =
+                            reading.id === entry.id
+                              ? entry.senses.map((sense) => sense.glossVi)
+                              : reading.gloss.split(" · ").filter(Boolean);
+                          return (
+                            <div className="reading" key={reading.id}>
+                              <p className="py">{reading.pinyin}</p>
+                              <ol className="senses">
+                                {senses.map((sense, i) => (
+                                  <li key={i}>{sense}</li>
+                                ))}
+                              </ol>
+                            </div>
+                          );
+                        })}
+                      </>
+                    ) : (
+                      <>
+                        <p className="py">{entry.pinyin}</p>
+                        <div className="meta">
+                          {entry.hsk ? <span>HSK {entry.hsk}</span> : null}
+                          <span>{entry.packName}</span>
+                        </div>
+                        <ol className="senses">
+                          {entry.senses.map((s, i) => (
+                            <li key={i}>{s.glossVi}</li>
+                          ))}
+                        </ol>
+                      </>
+                    )}
                     {entry.examples.length > 0 && (
                       <div className="examples">
                         {entry.examples.map((ex, i) => (
@@ -876,9 +1049,9 @@ function App() {
         <InkPad
           onClose={() => setInk(false)}
           onPick={(ch) => {
-            setTab("search");
-            setQuery(ch);
-            void runSearch(ch);
+            const { next, caret } = spliceQuery(ch);
+            stageQuery(next, caret);
+            void runSearch(next);
             setInk(false);
           }}
         />

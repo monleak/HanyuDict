@@ -480,6 +480,27 @@ button.primary:focus-visible,
 .hit i { grid-area: py; color: var(--seal); font-style: normal; }
 .hit em { grid-area: hsk; color: var(--muted); font-style: normal; font-size: 12px; }
 .hit span { grid-area: gloss; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hit.multi {
+  grid-template-areas: "hanzi reads hsk";
+  align-items: center;
+}
+.hit .reads {
+  grid-area: reads;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 4px;
+  align-items: baseline;
+  min-width: 0;
+  color: inherit;
+  white-space: normal;
+  overflow: visible;
+}
+.hit .reads .read { display: contents; }
+.hit .reads i,
+.hit .reads .read > span { grid-area: auto; }
+.hit .reads .read > span { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.reading + .reading { margin-top: 14px; }
 .hit.on, .hit:hover {
   background: rgba(239, 35, 60, 0.08);
   border-color: rgba(239, 35, 60, 0.35);
