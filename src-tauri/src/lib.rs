@@ -3,9 +3,9 @@ mod db;
 mod packs;
 mod translate;
 
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use db::{Db, EntryDetail, HistoryItem, PackInfo, ReviewStats, SearchHit};
@@ -16,7 +16,10 @@ pub struct AppState {
     db: Mutex<Option<Db>>,
 }
 
-fn with_db<T>(state: &State<AppState>, f: impl FnOnce(&Db) -> Result<T, String>) -> Result<T, String> {
+fn with_db<T>(
+    state: &State<AppState>,
+    f: impl FnOnce(&Db) -> Result<T, String>,
+) -> Result<T, String> {
     let guard = state.db.lock().map_err(|e| e.to_string())?;
     let db = guard
         .as_ref()
@@ -24,7 +27,10 @@ fn with_db<T>(state: &State<AppState>, f: impl FnOnce(&Db) -> Result<T, String>)
     f(db)
 }
 
-fn with_db_mut<T>(state: &State<AppState>, f: impl FnOnce(&mut Db) -> Result<T, String>) -> Result<T, String> {
+fn with_db_mut<T>(
+    state: &State<AppState>,
+    f: impl FnOnce(&mut Db) -> Result<T, String>,
+) -> Result<T, String> {
     let mut guard = state.db.lock().map_err(|e| e.to_string())?;
     let db = guard
         .as_mut()
@@ -39,7 +45,10 @@ async fn db_ready(state: State<'_, AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
-async fn search_entries(state: State<'_, AppState>, query: String) -> Result<Vec<SearchHit>, String> {
+async fn search_entries(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<SearchHit>, String> {
     with_db(&state, |db| db.search(&query, 50))
 }
 
@@ -73,7 +82,10 @@ async fn list_favorites(state: State<'_, AppState>) -> Result<Vec<SearchHit>, St
 }
 
 #[tauri::command]
-async fn list_review_queue(state: State<'_, AppState>, due_only: bool) -> Result<Vec<SearchHit>, String> {
+async fn list_review_queue(
+    state: State<'_, AppState>,
+    due_only: bool,
+) -> Result<Vec<SearchHit>, String> {
     with_db(&state, |db| db.list_review_queue(due_only))
 }
 
@@ -93,7 +105,11 @@ async fn list_packs(state: State<'_, AppState>) -> Result<Vec<PackInfo>, String>
 }
 
 #[tauri::command]
-async fn import_pack(app: AppHandle, state: State<'_, AppState>, path: String) -> Result<ImportReport, String> {
+async fn import_pack(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ImportReport, String> {
     let src = std::path::PathBuf::from(&path);
     let packs_dir = db::packs_dir(&app)?;
     let dest = db::copy_into_packs(&packs_dir, &src)?;
@@ -101,7 +117,11 @@ async fn import_pack(app: AppHandle, state: State<'_, AppState>, path: String) -
 }
 
 #[tauri::command]
-async fn set_pack_enabled(state: State<'_, AppState>, id: String, enabled: bool) -> Result<(), String> {
+async fn set_pack_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
     with_db(&state, |db| db.pipe_enabled(&id, enabled))
 }
 
@@ -112,16 +132,25 @@ async fn remove_pack(state: State<'_, AppState>, id: String) -> Result<(), Strin
 
 #[tauri::command]
 async fn export_pack(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
-    with_db(&state, |db| packs::export_pack(db, &id, std::path::Path::new(&path)))
+    with_db(&state, |db| {
+        packs::export_pack(db, &id, std::path::Path::new(&path))
+    })
 }
 
 #[tauri::command]
-async fn add_entry(state: State<'_, AppState>, entry: packs::NewEntry) -> Result<packs::AddEntryResult, String> {
+async fn add_entry(
+    state: State<'_, AppState>,
+    entry: packs::NewEntry,
+) -> Result<packs::AddEntryResult, String> {
     with_db_mut(&state, |db| packs::add_manual_entry(db, entry))
 }
 
 #[tauri::command]
-async fn set_gloss_override(state: State<'_, AppState>, id: i64, senses: Vec<String>) -> Result<EntryDetail, String> {
+async fn set_gloss_override(
+    state: State<'_, AppState>,
+    id: i64,
+    senses: Vec<String>,
+) -> Result<EntryDetail, String> {
     with_db(&state, |db| db.set_gloss_override(id, &senses))
 }
 
@@ -136,7 +165,11 @@ fn save_pack_template(path: String, kind: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn translate_text(state: State<'_, AppState>, text: String, direction: String) -> Result<TranslateResult, String> {
+async fn translate_text(
+    state: State<'_, AppState>,
+    text: String,
+    direction: String,
+) -> Result<TranslateResult, String> {
     with_db(&state, |db| Ok(translate::translate(db, &text, &direction)))
 }
 
@@ -182,7 +215,10 @@ async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> 
 }
 
 #[tauri::command]
-async fn scan_packs(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<ImportReport>, String> {
+async fn scan_packs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<ImportReport>, String> {
     let dir = db::packs_dir(&app)?;
     with_db_mut(&state, |db| packs::scan_packs(db, &dir))
 }
@@ -237,7 +273,8 @@ fn prepare_portable_webview2() {
                 let p = e.path();
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if p.is_dir() && name.contains("WebView2") && p.join("msedgewebview2.exe").is_file() {
+                if p.is_dir() && name.contains("WebView2") && p.join("msedgewebview2.exe").is_file()
+                {
                     runtime = Some(p);
                     break;
                 }
@@ -285,20 +322,26 @@ pub fn run() {
             let handle = app.handle().clone();
             std::thread::Builder::new()
                 .name("open-db".into())
-                .spawn(move || {
-                    match db::open_db(&handle) {
-                        Ok(db) => {
-                            if let Ok(mut g) = handle.state::<AppState>().db.lock() {
-                                *g = Some(db);
-                            }
-                            let _ = handle.emit("db-ready", ());
+                .spawn(move || match db::open_db(&handle) {
+                    Ok(db) => {
+                        if let Ok(mut g) = handle.state::<AppState>().db.lock() {
+                            *g = Some(db);
                         }
-                        Err(e) => {
-                            let _ = handle.emit("db-error", e);
-                        }
+                        let _ = handle.emit("db-ready", ());
+                    }
+                    Err(e) => {
+                        let _ = handle.emit("db-error", e);
                     }
                 })
                 .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            if let Some(main) = app.get_webview_window("main") {
+                let handle = app.handle().clone();
+                main.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { .. } = event {
+                        capture::shutdown(&handle);
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -333,8 +376,17 @@ pub fn run() {
             capture::start_capture,
             capture::end_capture,
             capture::capture_snapshot,
+            capture::capture_overlay_ready,
             capture::bind_capture_shortcut
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running HanyuDict");
+        .build(tauri::generate_context!())
+        .expect("error while running HanyuDict")
+        .run(|app, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                capture::shutdown(app);
+            }
+        });
 }

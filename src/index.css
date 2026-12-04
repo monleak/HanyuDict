@@ -753,11 +753,18 @@ th {
   font-family: var(--font-display);
 }
 
+html.cap-html,
+html.cap-html body,
+html.cap-html #root,
+.cap-root,
+.cap-root * {
+  cursor: crosshair;
+}
 .cap-root {
   position: fixed;
   inset: 0;
-  cursor: crosshair;
   user-select: none;
+  touch-action: none;
   overflow: hidden;
   background: #111;
 }
@@ -774,14 +781,22 @@ th {
   background: rgba(0, 0, 0, 0.45);
   pointer-events: none;
 }
+.cap-shade {
+  position: absolute;
+  background: rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  display: none;
+}
 .cap-sel {
   position: absolute;
-  border: 1.5px solid #ef233c;
-  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45), 0 0 18px rgba(239, 35, 60, 0.45);
+  display: none;
+  outline: 1.5px solid var(--seal);
   pointer-events: none;
+  z-index: 1;
 }
 .cap-hint {
   position: absolute;
+  z-index: 2;
   top: 16px;
   left: 50%;
   transform: translateX(-50%);
