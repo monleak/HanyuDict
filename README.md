@@ -1,10 +1,24 @@
 # HanyuDict
 
-Từ điển tiếng Trung–Việt **offline** cho Windows 10/11: tra từ Hán/pinyin, **Anh–Việt** (nhiều thuật ngữ tự động hoá), dịch từng từ bằng từ điển, vẽ tay chữ Hán, bổ sung data bằng file local (không cần rebuild, không cần mạng).
+Từ điển tiếng Trung cho máy tính trong xưởng sản xuất — những máy không có kết nối mạng.
 
-Kế hoạch chi tiết: [KE_HOACH.md](KE_HOACH.md).
+Tài liệu máy, màn hình HMI, nhãn thiết bị và hướng dẫn vận hành thường viết bằng tiếng Trung. Máy cạnh chuyền không được nối Internet, nên không tra được từ trên web và cũng không cài language pack lúc đang đứng máy. HanyuDict nằm sẵn trên máy đó: gõ chữ, pinyin hoặc tiếng Anh, xem nghĩa tiếng Việt, không cần mạng.
 
-## Yêu cầu
+App desktop cho Windows 10/11. Mọi tra cứu, dịch và dữ liệu thêm đều chạy local.
+
+## Tra được gì
+
+- **Từ Hán và pinyin** — giản thể lẫn phồn thể; gõ `nihao` hoặc `nǐ hǎo`. Lõi khoảng 121.000 mục Trung–Việt (CVDICT), có nhãn HSK và câu ví dụ.
+- **Thuật ngữ xưởng** — gói Anh–Việt đi kèm, ưu tiên từ tự động hoá: PLC, biến tần, cảm biến, khí nén, điện, mạng hiện trường, an toàn. Tra `PLC`, `sensor` hoặc nghĩa tiếng Việt đều được.
+- **Một đoạn chữ** — dịch Trung↔Việt và Anh↔Việt bằng từ điển, tách từ để bấm từng chữ xem mục. Nếu máy đã có model neural thì có thêm bản dịch câu, vẫn offline.
+- **Chữ không nhớ cách đọc** — vẽ trên màn hình, hoặc chụp vùng chữ trên màn hình máy để nhận dạng rồi tra.
+- **Từ riêng của xưởng** — thêm bằng file trên USB. Không cài lại app, không cần mạng.
+
+Lịch sử tra, sổ từ và gói dữ liệu giữ lại sau khi đóng app.
+
+Kế hoạch kỹ thuật: [KE_HOACH.md](KE_HOACH.md).
+
+## Yêu cầu để build
 
 - Windows 10/11 x64
 - [Node.js](https://nodejs.org/) 20+
@@ -24,7 +38,7 @@ npx tauri icon src/assets/hanyudict-icon.png
 npm run tauri dev
 ```
 
-Cài bản phát hành:
+Cài bản phát hành (máy xưởng chỉ cần file cài, không cần Node hay Rust):
 
 ```powershell
 npm run tauri build
@@ -32,15 +46,17 @@ npm run tauri build
 
 Installer nằm trong `src-tauri/target/release/bundle/`.
 
-## Bổ sung từ vựng
+## Thêm từ của xưởng
 
-Soạn `examples/pack-mau.json` rồi **Gói dữ liệu → Thêm gói…**, hoặc copy file vào `%APPDATA%\com.hanyudict.app\packs\` rồi **Quét thư mục packs**. Spec: [docs/PACK-FORMAT.md](docs/PACK-FORMAT.md).
+Soạn file theo [docs/PACK-FORMAT.md](docs/PACK-FORMAT.md) — mẫu ở `examples/pack-mau.json` — rồi trong app chọn **Gói dữ liệu → Thêm gói…**. Hoặc copy file vào `%APPDATA%\com.hanyudict.app\packs\` rồi **Quét thư mục packs**.
+
+Định dạng: JSON, CSV hoặc `.hydict`. Gỡ gói thì app trở về dữ liệu gốc; export gói để mang sang máy khác bằng USB.
 
 ## Dữ liệu
 
-Xem [CREDITS.md](CREDITS.md). Lõi ~121.000 mục CVDICT (Hán–Việt), gắn HSK, ví dụ Tatoeba, cộng gói **Anh–Việt** (ưu tiên thuật ngữ tự động hoá công nghiệp).
+Nguồn và giấy phép: [CREDITS.md](CREDITS.md).
 
-Dịch đoạn: từ điển + tách từ (bấm từ để tra), gồm Trung↔Việt và Anh↔Việt. Neural offline nếu đã có model (pivot ZH→EN→VI, Anh↔Việt trực tiếp):
+Dịch neural là tuỳ chọn. Không có model thì app vẫn dịch bằng từ điển. Tải model một lần trên máy có mạng, rồi copy sang máy xưởng:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File data\scripts\download_mt_models.ps1
