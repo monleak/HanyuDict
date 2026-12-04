@@ -22,8 +22,10 @@ export type EntryDetail = {
   packId: string;
   packName: string;
   senses: Sense[];
+  originalSenses: Sense[];
   examples: Example[];
   favorite: boolean;
+  glossCorrected: boolean;
 };
 
 export type HistoryItem = {

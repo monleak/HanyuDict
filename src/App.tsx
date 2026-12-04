@@ -14,6 +14,7 @@ import {
 import type { AppInfo, EntryDetail, HistoryItem, PackInfo, SearchHit, Tab, TranslateDir, TranslateSegment } from "./lib/types";
 import { isLatinHead } from "./lib/types";
 import AddEntry from "./components/AddEntry";
+import { GlossActions, GlossSession, OpenSenses } from "./components/GlossEdit";
 import Icon from "./components/Icon";
 import InkPad from "./components/InkPad";
 import TitleBar from "./components/TitleBar";
@@ -456,6 +457,17 @@ function App() {
     setFavorites(await api.favorites());
   }
 
+  async function onGlossUpdated(next: EntryDetail) {
+    setEntry(next);
+    try {
+      setHistory(await api.history());
+      setFavorites(await api.favorites());
+    } catch {
+      /* danh sách phụ */
+    }
+    if (queryRef.current.trim()) await runSearch(queryRef.current);
+  }
+
   async function onImport() {
     const path = await open({
       multiple: false,
@@ -737,7 +749,7 @@ function App() {
               <section className="detail">
                 {!entry && <p className="muted">Chọn một mục từ để xem nghĩa.</p>}
                 {entry && (
-                  <>
+                  <GlossSession entry={entry} onUpdated={(next) => void onGlossUpdated(next)} onStatus={(msg) => showStatus(msg)}>
                     <div className={isLatinHead(hero) ? "hanzi-hero latin" : "hanzi-hero"}>{hero}</div>
                     {entry.traditional && entry.traditional !== entry.simplified && (
                       <p className="trad">
@@ -749,23 +761,25 @@ function App() {
                         <div className="meta">
                           {openHsk ? <span>HSK {openHsk}</span> : null}
                           <span>{entry.packName}</span>
+                          {entry.glossCorrected ? <span>Đã sửa</span> : null}
                         </div>
-                        {multiReadings.map((reading) => {
-                          const senses =
-                            reading.id === entry.id
-                              ? entry.senses.map((sense) => sense.glossVi)
-                              : reading.gloss.split(" · ").filter(Boolean);
-                          return (
-                            <div className="reading" key={reading.id}>
-                              <p className="py">{reading.pinyin}</p>
+                        {multiReadings.map((reading) => (
+                          <div className="reading" key={reading.id}>
+                            <p className="py">{reading.pinyin}</p>
+                            {reading.id === entry.id ? (
+                              <OpenSenses />
+                            ) : (
                               <ol className="senses">
-                                {senses.map((sense, i) => (
-                                  <li key={i}>{sense}</li>
-                                ))}
+                                {reading.gloss
+                                  .split(" · ")
+                                  .filter(Boolean)
+                                  .map((sense, i) => (
+                                    <li key={i}>{sense}</li>
+                                  ))}
                               </ol>
-                            </div>
-                          );
-                        })}
+                            )}
+                          </div>
+                        ))}
                       </>
                     ) : (
                       <>
@@ -773,12 +787,9 @@ function App() {
                         <div className="meta">
                           {entry.hsk ? <span>HSK {entry.hsk}</span> : null}
                           <span>{entry.packName}</span>
+                          {entry.glossCorrected ? <span>Đã sửa</span> : null}
                         </div>
-                        <ol className="senses">
-                          {entry.senses.map((s, i) => (
-                            <li key={i}>{s.glossVi}</li>
-                          ))}
-                        </ol>
+                        <OpenSenses />
                       </>
                     )}
                     {entry.examples.length > 0 && (
@@ -791,16 +802,18 @@ function App() {
                         ))}
                       </div>
                     )}
-                    <button
-                      type="button"
-                      className={entry.favorite ? "" : "primary"}
-                      aria-pressed={entry.favorite}
-                      onClick={() => void onFav()}
-                    >
-                      <Icon name={entry.favorite ? "bookmarkOn" : "bookmark"} />
-                      {entry.favorite ? "Đã lưu" : "Lưu vào sổ từ"}
-                    </button>
-                  </>
+                    <GlossActions>
+                      <button
+                        type="button"
+                        className={entry.favorite ? "" : "primary"}
+                        aria-pressed={entry.favorite}
+                        onClick={() => void onFav()}
+                      >
+                        <Icon name={entry.favorite ? "bookmarkOn" : "bookmark"} />
+                        {entry.favorite ? "Đã lưu" : "Lưu vào sổ từ"}
+                      </button>
+                    </GlossActions>
+                  </GlossSession>
                 )}
               </section>
             </div>
@@ -1000,7 +1013,7 @@ function App() {
             </div>
             <p className="muted">
               Lõi: {info?.coreName} (phiên bản {info?.coreVersion}). Cài bản app mới sẽ tự cập nhật lõi, giữ gói user /
-              lịch sử / sổ từ.
+              lịch sử / sổ từ / nghĩa đã sửa.
             </p>
             <p className="muted">Thư mục dữ liệu: {info?.dataDir}</p>
             <p>

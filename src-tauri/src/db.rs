@@ -1,7 +1,7 @@
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -50,8 +50,10 @@ pub struct EntryDetail {
     pub pack_id: String,
     pub pack_name: String,
     pub senses: Vec<Sense>,
+    pub original_senses: Vec<Sense>,
     pub examples: Vec<Example>,
     pub favorite: bool,
+    pub gloss_corrected: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -138,6 +140,15 @@ pub struct ReviewStats {
     pub due: i64,
 }
 
+const GLOSS_OVERRIDE_DDL: &str = "CREATE TABLE IF NOT EXISTS gloss_overrides (
+  simplified TEXT NOT NULL,
+  pinyin_num TEXT NOT NULL DEFAULT '',
+  ord INTEGER NOT NULL,
+  gloss_vi TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (simplified, pinyin_num, ord)
+);";
+
 fn ensure_aux_tables(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -153,7 +164,8 @@ fn ensure_aux_tables(conn: &Connection) -> Result<(), String> {
          );
          CREATE INDEX IF NOT EXISTS idx_entries_simp_nocase ON entries(simplified COLLATE NOCASE);",
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    conn.execute_batch(GLOSS_OVERRIDE_DDL).map_err(|e| e.to_string())
 }
 
 fn sqlite_sidecar(dest: &Path, suffix: &str) -> PathBuf {
@@ -225,6 +237,21 @@ fn restore_user_data(conn: &Connection, old: &Path) -> Result<(), String> {
            JOIN entries e ON e.simplified = be.simplified
              AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');",
     );
+    let _ = conn.execute_batch(GLOSS_OVERRIDE_DDL);
+    let has_overrides: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM old.sqlite_master WHERE type = 'table' AND name = 'gloss_overrides'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_overrides > 0 {
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO gloss_overrides (simplified, pinyin_num, ord, gloss_vi, updated_at)
+             SELECT simplified, pinyin_num, ord, gloss_vi, updated_at FROM old.gloss_overrides",
+            [],
+        );
+    }
     let _ = conn.execute("DETACH DATABASE old", []);
     Ok(())
 }
@@ -388,6 +415,24 @@ ORDER BY {order}
 LIMIT ?1
 "#;
 
+fn clean_glosses(glosses: &[String]) -> Result<Vec<String>, String> {
+    let cleaned: Vec<String> = glosses
+        .iter()
+        .map(|gloss| gloss.trim().to_string())
+        .filter(|gloss| !gloss.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Err("Cần ít nhất một nghĩa.".into());
+    }
+    if cleaned.len() > 12 {
+        return Err("Tối đa 12 nghĩa.".into());
+    }
+    if cleaned.iter().any(|gloss| gloss.chars().count() > 500) {
+        return Err("Mỗi nghĩa tối đa 500 ký tự.".into());
+    }
+    Ok(cleaned)
+}
+
 fn map_hit(row: &rusqlite::Row) -> rusqlite::Result<SearchHit> {
     Ok(SearchHit {
         id: row.get(0)?,
@@ -402,6 +447,12 @@ fn map_hit(row: &rusqlite::Row) -> rusqlite::Result<SearchHit> {
 
 impl Db {
     pub fn search(&self, query: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
+        let mut hits = self.collect_hits(query, limit)?;
+        self.overlay_hits(&mut hits)?;
+        Ok(hits)
+    }
+
+    fn collect_hits(&self, query: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(vec![]);
@@ -601,10 +652,10 @@ impl Db {
 
     fn search_gloss(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
         let fts = q.replace('"', " ").trim().to_string();
-        if fts.is_empty() {
-            return Ok(vec![]);
-        }
-        let sql = r#"
+        let base = if fts.is_empty() {
+            vec![]
+        } else {
+            let sql = r#"
             WITH hits AS (
               SELECT entry_id FROM fts_entries WHERE gloss_vi MATCH ?2 LIMIT 80
             ),
@@ -624,25 +675,47 @@ impl Db {
             FROM ranked r WHERE r.rn = 1
             LIMIT ?1
         "#;
-        let fts_hits = (|| -> Result<Vec<SearchHit>, String> {
-            let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![limit, fts], map_hit)
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
-        })();
-        if let Ok(hits) = fts_hits {
-            return Ok(hits);
+            let fts_hits = (|| -> Result<Vec<SearchHit>, String> {
+                let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![limit, fts], map_hit)
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+            })();
+            if let Ok(hits) = fts_hits {
+                hits
+            } else {
+                let like = format!("%{q}%");
+                let sql2 = LOOKUP_SQL
+                    .replace(
+                        "{where}",
+                        "EXISTS (SELECT 1 FROM senses s WHERE s.entry_id = e.id AND s.gloss_vi LIKE ?2)",
+                    )
+                    .replace("{order}", "LENGTH(simplified), id");
+                let mut stmt2 = self.conn.prepare(&sql2).map_err(|e| e.to_string())?;
+                let rows = stmt2
+                    .query_map(params![limit, like], map_hit)
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+            }
+        };
+        let extra = self.search_by_override(q, limit)?;
+        Ok(merge_hits(limit, [extra, base]))
+    }
+
+    fn search_by_override(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
+        if q.trim().is_empty() || !self.gloss_override_table() {
+            return Ok(vec![]);
         }
-        let like = format!("%{q}%");
-        let sql2 = LOOKUP_SQL
+        let like = format!("%{}%", like_escape(q.trim()));
+        let sql = LOOKUP_SQL
             .replace(
                 "{where}",
-                "EXISTS (SELECT 1 FROM senses s WHERE s.entry_id = e.id AND s.gloss_vi LIKE ?2)",
+                "EXISTS (SELECT 1 FROM gloss_overrides o WHERE o.simplified = e.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '') AND o.gloss_vi LIKE ?2 ESCAPE '\\')",
             )
             .replace("{order}", "LENGTH(simplified), id");
-        let mut stmt2 = self.conn.prepare(&sql2).map_err(|e| e.to_string())?;
-        let rows = stmt2
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
             .query_map(params![limit, like], map_hit)
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
@@ -670,8 +743,10 @@ impl Db {
                     pack_id: row.get(7)?,
                     pack_name: row.get(8)?,
                     senses: vec![],
+                    original_senses: vec![],
                     examples: vec![],
                     favorite: row.get::<_, i64>(9)? != 0,
+                    gloss_corrected: false,
                 })
             })
             .optional()
@@ -707,7 +782,190 @@ impl Db {
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
+        self.apply_gloss(&mut entry)?;
         Ok(entry)
+    }
+
+    pub fn set_gloss_override(&self, entry_id: i64, glosses: &[String]) -> Result<EntryDetail, String> {
+        let cleaned = clean_glosses(glosses)?;
+        let (simplified, pinyin_num) = self.entry_head(entry_id)?;
+        let original = self.sense_texts(entry_id)?;
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM gloss_overrides WHERE simplified = ?1 AND pinyin_num = ?2",
+            params![simplified, pinyin_num],
+        )
+        .map_err(|e| e.to_string())?;
+        if cleaned != original {
+            for (ord, gloss) in cleaned.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO gloss_overrides (simplified, pinyin_num, ord, gloss_vi, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, datetime('now'))",
+                    params![simplified, pinyin_num, ord as i64, gloss],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        self.get_entry(entry_id)
+    }
+
+    pub fn clear_gloss_override(&self, entry_id: i64) -> Result<EntryDetail, String> {
+        let (simplified, pinyin_num) = self.entry_head(entry_id)?;
+        self.conn
+            .execute(
+                "DELETE FROM gloss_overrides WHERE simplified = ?1 AND pinyin_num = ?2",
+                params![simplified, pinyin_num],
+            )
+            .map_err(|e| e.to_string())?;
+        self.get_entry(entry_id)
+    }
+
+    fn gloss_override_table(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gloss_overrides'",
+                [],
+                |_| Ok(1i64),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn entry_head(&self, id: i64) -> Result<(String, String), String> {
+        self.conn
+            .query_row(
+                "SELECT simplified, IFNULL(pinyin_num, '') FROM entries WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Không tìm thấy mục từ".to_string())
+    }
+
+    fn sense_texts(&self, id: i64) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT gloss_vi FROM senses WHERE entry_id = ?1 ORDER BY ord, id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        for gloss in &mut out {
+            *gloss = gloss.trim().to_string();
+        }
+        out.retain(|gloss| !gloss.is_empty());
+        Ok(out)
+    }
+
+    fn apply_gloss(&self, entry: &mut EntryDetail) -> Result<(), String> {
+        entry.original_senses = entry.senses.clone();
+        entry.gloss_corrected = false;
+        let pinyin_num = entry.pinyin_num.clone().unwrap_or_default();
+        let corrected = self.override_sense_rows(&entry.simplified, &pinyin_num)?;
+        if !corrected.is_empty() {
+            entry.senses = corrected;
+            entry.gloss_corrected = true;
+        }
+        Ok(())
+    }
+
+    fn override_sense_rows(&self, simplified: &str, pinyin_num: &str) -> Result<Vec<Sense>, String> {
+        if !self.gloss_override_table() {
+            return Ok(vec![]);
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT gloss_vi FROM gloss_overrides
+                 WHERE simplified = ?1 AND pinyin_num = ?2
+                 ORDER BY ord",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![simplified, pinyin_num], |row| {
+                Ok(Sense {
+                    gloss_vi: row.get(0)?,
+                    source: Some("user".into()),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    fn override_first_gloss(&self, entry_id: i64) -> Result<Option<String>, String> {
+        if !self.gloss_override_table() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT o.gloss_vi FROM entries e
+                 JOIN gloss_overrides o
+                   ON o.simplified = e.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '')
+                 WHERE e.id = ?1
+                 ORDER BY o.ord
+                 LIMIT 1",
+                params![entry_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    fn override_gloss_map(&self, ids: &[i64]) -> Result<HashMap<i64, String>, String> {
+        if ids.is_empty() || !self.gloss_override_table() {
+            return Ok(HashMap::new());
+        }
+        let list = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT e.id, o.gloss_vi
+             FROM entries e
+             JOIN gloss_overrides o
+               ON o.simplified = e.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '')
+             WHERE e.id IN ({list})
+             ORDER BY e.id, o.ord"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut grouped: HashMap<i64, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (id, gloss) = row.map_err(|e| e.to_string())?;
+            grouped.entry(id).or_default().push(gloss);
+        }
+        Ok(grouped
+            .into_iter()
+            .map(|(id, parts)| (id, parts.join(" · ")))
+            .collect())
+    }
+
+    fn overlay_hits(&self, hits: &mut [SearchHit]) -> Result<(), String> {
+        let ids: Vec<i64> = hits.iter().map(|hit| hit.id).collect();
+        let map = self.override_gloss_map(&ids)?;
+        for hit in hits.iter_mut() {
+            if let Some(gloss) = map.get(&hit.id) {
+                hit.gloss = gloss.clone();
+            }
+        }
+        Ok(())
+    }
+
+    fn overlay_history(&self, items: &mut [HistoryItem]) -> Result<(), String> {
+        let ids: Vec<i64> = items.iter().filter_map(|item| item.entry_id).collect();
+        let map = self.override_gloss_map(&ids)?;
+        for item in items.iter_mut() {
+            if let Some(id) = item.entry_id {
+                if let Some(gloss) = map.get(&id) {
+                    item.gloss = Some(gloss.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn add_history(&self, query: &str, entry_id: Option<i64>) -> Result<(), String> {
@@ -749,7 +1007,9 @@ impl Db {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        let mut items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        self.overlay_history(&mut items)?;
+        Ok(items)
     }
 
     pub fn clear_history(&self) -> Result<(), String> {
@@ -796,7 +1056,9 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], map_hit).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        let mut hits = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        self.overlay_hits(&mut hits)?;
+        Ok(hits)
     }
 
     pub fn list_packs(&self) -> Result<Vec<PackInfo>, String> {
@@ -830,16 +1092,16 @@ impl Db {
                  WHERE e.simplified = ?1 OR e.traditional = ?1
                  ORDER BY p.priority DESC, s.ord
                  LIMIT 1";
-        if let Some(hit) = self
+        let hit = if let Some(hit) = self
             .conn
             .query_row(sql, params![word], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .ok()
             .flatten()
         {
-            return Some(hit);
-        }
-        let sql_ci = "SELECT e.id, e.simplified, s.gloss_vi
+            Some(hit)
+        } else {
+            let sql_ci = "SELECT e.id, e.simplified, s.gloss_vi
                  FROM entries e
                  JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
                  JOIN senses s ON s.entry_id = e.id
@@ -847,11 +1109,16 @@ impl Db {
                    AND e.simplified = ?1 COLLATE NOCASE
                  ORDER BY p.priority DESC, s.ord
                  LIMIT 1";
-        self.conn
-            .query_row(sql_ci, params![word], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()
-            .ok()
-            .flatten()
+            self.conn
+                .query_row(sql_ci, params![word], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()
+                .ok()
+                .flatten()
+        };
+        hit.map(|(id, head, gloss)| {
+            let gloss = self.override_first_gloss(id).ok().flatten().unwrap_or(gloss);
+            (id, head, gloss)
+        })
     }
 
     pub fn lookup_vi_to_zh(&self, phrase: &str) -> Option<SearchHit> {
@@ -863,6 +1130,9 @@ impl Db {
     }
 
     fn lookup_vi(&self, phrase: &str, want_latin: bool) -> Option<SearchHit> {
+        if let Some(hit) = self.lookup_vi_override(phrase, want_latin) {
+            return Some(hit);
+        }
         let like = format!("%{phrase}%");
         let mut stmt = self
             .conn
@@ -873,6 +1143,32 @@ impl Db {
                  JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
                  WHERE s.gloss_vi LIKE ?1
                  ORDER BY LENGTH(s.gloss_vi), p.priority DESC
+                 LIMIT 40",
+            )
+            .ok()?;
+        let rows = stmt.query_map(params![like], map_hit).ok()?;
+        for row in rows.flatten() {
+            if is_hanzi_query(&row.simplified) != want_latin {
+                return Some(row);
+            }
+        }
+        None
+    }
+
+    fn lookup_vi_override(&self, phrase: &str, want_latin: bool) -> Option<SearchHit> {
+        if phrase.trim().is_empty() || !self.gloss_override_table() {
+            return None;
+        }
+        let like = format!("%{}%", like_escape(phrase.trim()));
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, o.gloss_vi, e.pack_id
+                 FROM gloss_overrides o
+                 JOIN entries e ON e.simplified = o.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '')
+                 JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+                 WHERE o.gloss_vi LIKE ?1 ESCAPE '\\'
+                 ORDER BY LENGTH(o.gloss_vi), p.priority DESC, o.ord
                  LIMIT 40",
             )
             .ok()?;
@@ -981,7 +1277,9 @@ impl Db {
         };
         let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], map_hit).map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        let mut hits = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        self.overlay_hits(&mut hits)?;
+        Ok(hits)
     }
 
     pub fn review_stats(&self) -> Result<ReviewStats, String> {
@@ -1136,5 +1434,107 @@ mod search_sentence {
     fn single_word_stays_a_headword() {
         let hits = open_core().search("你好", 20).unwrap();
         assert!(hits.iter().any(|h| h.simplified == "你好"), "{hits:?}");
+    }
+}
+
+#[cfg(test)]
+mod gloss_override {
+    use super::*;
+
+    fn mem() -> Db {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE packs (
+               id TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               version INTEGER NOT NULL DEFAULT 1,
+               priority INTEGER NOT NULL DEFAULT 0,
+               enabled INTEGER NOT NULL DEFAULT 1,
+               entry_count INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE entries (
+               id INTEGER PRIMARY KEY,
+               simplified TEXT NOT NULL,
+               traditional TEXT,
+               pinyin TEXT,
+               pinyin_num TEXT,
+               pinyin_norm TEXT,
+               hsk INTEGER,
+               radical TEXT,
+               pack_id TEXT NOT NULL
+             );
+             CREATE TABLE senses (
+               id INTEGER PRIMARY KEY,
+               entry_id INTEGER NOT NULL,
+               gloss_vi TEXT NOT NULL,
+               source TEXT,
+               ord INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE examples (
+               id INTEGER PRIMARY KEY,
+               entry_id INTEGER NOT NULL,
+               zh TEXT,
+               vi TEXT,
+               source TEXT
+             );
+             CREATE TABLE favorites (
+               entry_id INTEGER PRIMARY KEY,
+               saved_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        ensure_aux_tables(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO packs (id, name, priority, enabled) VALUES ('core', 'Lõi', 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (id, simplified, pinyin, pinyin_num, pinyin_norm, pack_id)
+             VALUES (1, '泵', 'bèng', 'beng4', 'beng', 'core')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO senses (entry_id, gloss_vi, ord) VALUES (1, 'sai', 0)",
+            [],
+        )
+        .unwrap();
+        Db { conn }
+    }
+
+    #[test]
+    fn correction_keeps_original_and_replaces_display() {
+        let db = mem();
+        let before = db.get_entry(1).unwrap();
+        assert!(!before.gloss_corrected);
+        assert_eq!(before.senses[0].gloss_vi, "sai");
+
+        let edited = db.set_gloss_override(1, &["một".into(), "hai".into()]).unwrap();
+        assert!(edited.gloss_corrected);
+        assert_eq!(
+            edited.senses.iter().map(|s| s.gloss_vi.as_str()).collect::<Vec<_>>(),
+            vec!["một", "hai"]
+        );
+        assert_eq!(edited.original_senses[0].gloss_vi, "sai");
+
+        let hits = db.search("泵", 5).unwrap();
+        assert_eq!(hits[0].gloss, "một · hai");
+        let by_new = db.search("một", 5).unwrap();
+        assert_eq!(by_new[0].simplified, "泵");
+        let by_old = db.search("sai", 5).unwrap();
+        assert_eq!(by_old[0].simplified, "泵");
+        assert_eq!(by_old[0].gloss, "một · hai");
+
+        let same = db.set_gloss_override(1, &["sai".into()]).unwrap();
+        assert!(!same.gloss_corrected);
+        assert_eq!(same.senses[0].gloss_vi, "sai");
+
+        let again = db.set_gloss_override(1, &["đúng".into()]).unwrap();
+        assert!(again.gloss_corrected);
+        let restored = db.clear_gloss_override(1).unwrap();
+        assert!(!restored.gloss_corrected);
+        assert_eq!(restored.original_senses[0].gloss_vi, "sai");
+        assert_eq!(db.search("泵", 5).unwrap()[0].gloss, "sai");
     }
 }

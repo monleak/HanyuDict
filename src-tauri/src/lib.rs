@@ -121,6 +121,16 @@ async fn add_entry(state: State<'_, AppState>, entry: packs::NewEntry) -> Result
 }
 
 #[tauri::command]
+async fn set_gloss_override(state: State<'_, AppState>, id: i64, senses: Vec<String>) -> Result<EntryDetail, String> {
+    with_db(&state, |db| db.set_gloss_override(id, &senses))
+}
+
+#[tauri::command]
+async fn clear_gloss_override(state: State<'_, AppState>, id: i64) -> Result<EntryDetail, String> {
+    with_db(&state, |db| db.clear_gloss_override(id))
+}
+
+#[tauri::command]
 fn save_pack_template(path: String, kind: String) -> Result<(), String> {
     packs::write_template(std::path::Path::new(&path), &kind)
 }
@@ -308,6 +318,8 @@ pub fn run() {
             remove_pack,
             export_pack,
             add_entry,
+            set_gloss_override,
+            clear_gloss_override,
             save_pack_template,
             translate_text,
             convert_script,

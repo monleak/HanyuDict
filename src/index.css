@@ -265,6 +265,7 @@ kbd {
 .entry-form input,
 .entry-form textarea,
 .entry-form select,
+.gloss-edit input,
 textarea {
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.05);
@@ -313,6 +314,7 @@ textarea {
 .entry-form input:focus,
 .entry-form textarea:focus,
 .entry-form select:focus,
+.gloss-edit input:focus,
 textarea:focus {
   border-color: var(--seal);
   box-shadow: 0 0 0 3px rgba(239, 35, 60, 0.18);
@@ -328,6 +330,8 @@ input[type="checkbox"] {
 .ink-actions button,
 .row-actions button,
 .detail > button,
+.detail-actions button,
+.gloss-actions button,
 .entry-form button,
 button.ghost,
 button.primary,
@@ -354,6 +358,8 @@ button.icon-btn,
 .ink-actions button:hover,
 .row-actions button:hover,
 .detail > button:hover,
+.detail-actions button:hover,
+.gloss-actions button:hover,
 .entry-form button:hover,
 button.ghost:hover,
 button.icon-btn:hover,
@@ -367,6 +373,8 @@ button.icon-btn:hover,
 .ink-actions button:active,
 .row-actions button:active,
 .detail > button:active,
+.detail-actions button:active,
+.gloss-actions button:active,
 .entry-form button:active,
 button.ghost:active,
 button.primary:active,
@@ -385,6 +393,8 @@ button.primary:hover,
 .grade.good:hover { background: var(--seal-dark); color: #fff; }
 button.primary:disabled,
 .toolbar button:disabled,
+.gloss-actions button:disabled,
+.detail-actions button:disabled,
 .grade:disabled,
 button.icon-btn:disabled { opacity: 0.45; cursor: default; transform: none; }
 button.ghost, .list > button.ghost {
@@ -401,6 +411,8 @@ button.icon-btn {
 .ink-actions button:focus-visible,
 .row-actions button:focus-visible,
 .detail > button:focus-visible,
+.detail-actions button:focus-visible,
+.gloss-actions button:focus-visible,
 .entry-form button:focus-visible,
 button.ghost:focus-visible,
 button.primary:focus-visible,
@@ -415,13 +427,15 @@ button.icon-btn:focus-visible,
 button.primary:focus-visible,
 .grade.good:focus-visible { border-color: transparent; }
 .toolbar button[aria-pressed="true"],
-.detail > button[aria-pressed="true"] {
+.detail > button[aria-pressed="true"],
+.detail-actions button[aria-pressed="true"] {
   color: #fff;
   border-color: var(--seal);
   background: rgba(239, 35, 60, 0.14);
 }
 .toolbar button[aria-pressed="true"]:hover,
-.detail > button[aria-pressed="true"]:hover {
+.detail > button[aria-pressed="true"]:hover,
+.detail-actions button[aria-pressed="true"]:hover {
   background: rgba(239, 35, 60, 0.22);
   color: #fff;
 }
@@ -530,6 +544,44 @@ button.primary:focus-visible,
   padding: 2px 10px;
 }
 .senses { padding-left: 18px; line-height: 1.7; }
+.gloss-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.gloss-line {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+.gloss-line input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+}
+.gloss-actions,
+.detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.detail-actions { margin-top: 16px; }
+.gloss-origin {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.gloss-origin h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.gloss-origin .senses { color: var(--ink); margin: 0; }
 .examples p {
   display: flex;
   flex-direction: column;
