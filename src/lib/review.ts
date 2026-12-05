@@ -3,7 +3,7 @@ import { isLatinHead } from "./types";
 
 export type Script = "hans" | "hant";
 
-export type ReviewChoice = { key: string; text: string; correct: boolean };
+export type ReviewChoice = { key: string; text: string; full: string; correct: boolean };
 
 export type ScrambleTile = { id: string; char: string };
 
@@ -67,7 +67,7 @@ export function hanziOf(card: SearchHit, script: Script): string {
 }
 
 export function directionLabel(direction: ReviewDir): string {
-  return direction === "zh-vi" ? "Hán → Việt" : "Việt → Hán";
+  return direction === "zh-vi" ? "Từ → Nghĩa" : "Nghĩa → Từ";
 }
 
 export function modeLabel(mode: ReviewMode): string {
@@ -82,6 +82,20 @@ export function queuePos(total: number, remaining: number): number {
 export function faceText(card: SearchHit, direction: ReviewDir, script: Script, face: "source" | "target"): string {
   const showHanzi = direction === "zh-vi" ? face === "source" : face === "target";
   return showHanzi ? hanziOf(card, script) : card.gloss;
+}
+
+export function firstSense(gloss: string): string {
+  const part = gloss
+    .split(" · ")
+    .map((sense) => sense.trim())
+    .find(Boolean);
+  return part || gloss.trim();
+}
+
+export function choiceLabel(card: SearchHit, direction: ReviewDir, script: Script, face: "source" | "target"): string {
+  const full = faceText(card, direction, script, face);
+  const hanzi = direction === "zh-vi" ? face === "source" : face === "target";
+  return hanzi ? full : firstSense(full);
 }
 
 export function scramblePrompt(card: SearchHit, direction: ReviewDir): string {
@@ -104,24 +118,27 @@ export function prepareReview(
   cards: SearchHit[],
   mode: ReviewMode,
   script: Script,
-): { cards: SearchHit[]; reason?: string } {
+): { cards: SearchHit[]; reason?: string; skipped: number } {
   if (mode === "pinyin") {
     const next = cards.filter((card) => (card.pinyin ?? "").trim().length > 0);
-    if (next.length === 0) return { cards: [], reason: "Không có từ nào kèm pinyin." };
-    return { cards: next };
+    const skipped = cards.length - next.length;
+    if (next.length === 0) return { cards: [], reason: "Không có từ nào kèm pinyin.", skipped };
+    return { cards: next, skipped };
   }
   if (mode === "scramble") {
     const next = cards.filter((card) => canScramble(card, script));
-    if (next.length === 0) return { cards: [], reason: "Xếp chữ cần từ có ít nhất 2 chữ Hán." };
-    return { cards: next };
+    const skipped = cards.length - next.length;
+    if (next.length === 0) return { cards: [], reason: "Xếp chữ cần từ có ít nhất 2 chữ Hán.", skipped };
+    return { cards: next, skipped };
   }
   if ((mode === "quiz" || mode === "match") && cards.length < 2) {
     return {
       cards: [],
       reason: mode === "quiz" ? "Trắc nghiệm cần ít nhất 2 từ." : "Ghép cặp cần ít nhất 2 từ.",
+      skipped: 0,
     };
   }
-  return { cards };
+  return { cards, skipped: 0 };
 }
 
 export function choicesFor(
@@ -131,16 +148,17 @@ export function choicesFor(
   script: Script,
   count = 4,
 ): ReviewChoice[] {
-  const answer = faceText(card, direction, script, "target");
+  const answer = choiceLabel(card, direction, script, "target");
+  const answerFull = faceText(card, direction, script, "target");
   const seen = new Set<string>([normChoice(answer)]);
-  const picks: ReviewChoice[] = [{ key: `ok-${card.id}`, text: answer, correct: true }];
+  const picks: ReviewChoice[] = [{ key: `ok-${card.id}`, text: answer, full: answerFull, correct: true }];
   for (const other of shuffle(pool)) {
     if (other.id === card.id) continue;
-    const text = faceText(other, direction, script, "target");
+    const text = choiceLabel(other, direction, script, "target");
     const key = normChoice(text);
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    picks.push({ key: `d-${other.id}`, text, correct: false });
+    picks.push({ key: `d-${other.id}`, text, full: faceText(other, direction, script, "target"), correct: false });
     if (picks.length >= count) break;
   }
   return shuffle(picks);

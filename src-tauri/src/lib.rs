@@ -5,7 +5,7 @@ mod translate;
 
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use db::{Db, EntryDetail, HistoryItem, PackInfo, ReviewStats, SearchHit};
@@ -13,29 +13,39 @@ use packs::ImportReport;
 use translate::TranslateResult;
 
 pub struct AppState {
-    db: Mutex<Option<Db>>,
+    db: Arc<Mutex<Option<Db>>>,
 }
 
-fn with_db<T>(
-    state: &State<AppState>,
-    f: impl FnOnce(&Db) -> Result<T, String>,
+async fn block_db<T: Send + 'static>(
+    state: &State<'_, AppState>,
+    f: impl FnOnce(&Db) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let guard = state.db.lock().map_err(|e| e.to_string())?;
-    let db = guard
-        .as_ref()
-        .ok_or_else(|| "Đang tải từ điển, đợi giây lát…".to_string())?;
-    f(db)
+    let handle = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = handle.lock().map_err(|e| e.to_string())?;
+        let db = guard
+            .as_ref()
+            .ok_or_else(|| "Đang tải từ điển, đợi giây lát…".to_string())?;
+        f(db)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-fn with_db_mut<T>(
-    state: &State<AppState>,
-    f: impl FnOnce(&mut Db) -> Result<T, String>,
+async fn block_db_mut<T: Send + 'static>(
+    state: &State<'_, AppState>,
+    f: impl FnOnce(&mut Db) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let mut guard = state.db.lock().map_err(|e| e.to_string())?;
-    let db = guard
-        .as_mut()
-        .ok_or_else(|| "Đang tải từ điển, đợi giây lát…".to_string())?;
-    f(db)
+    let handle = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = handle.lock().map_err(|e| e.to_string())?;
+        let db = guard
+            .as_mut()
+            .ok_or_else(|| "Đang tải từ điển, đợi giây lát…".to_string())?;
+        f(db)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -49,36 +59,37 @@ async fn search_entries(
     state: State<'_, AppState>,
     query: String,
 ) -> Result<Vec<SearchHit>, String> {
-    with_db(&state, |db| db.search(&query, 50))
+    block_db(&state, move |db| db.search(&query, 50)).await
 }
 
 #[tauri::command]
 async fn get_entry(state: State<'_, AppState>, id: i64) -> Result<EntryDetail, String> {
-    with_db(&state, |db| {
+    block_db(&state, move |db| {
         let entry = db.get_entry(id)?;
         db.add_history(&entry.simplified, Some(id))?;
         Ok(entry)
     })
+    .await
 }
 
 #[tauri::command]
 async fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryItem>, String> {
-    with_db(&state, |db| db.list_history())
+    block_db(&state, |db| db.list_history()).await
 }
 
 #[tauri::command]
 async fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
-    with_db(&state, |db| db.clear_history())
+    block_db(&state, |db| db.clear_history()).await
 }
 
 #[tauri::command]
 async fn toggle_favorite(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
-    with_db(&state, |db| db.toggle_favorite(id))
+    block_db(&state, move |db| db.toggle_favorite(id)).await
 }
 
 #[tauri::command]
 async fn list_favorites(state: State<'_, AppState>) -> Result<Vec<SearchHit>, String> {
-    with_db(&state, |db| db.list_favorites())
+    block_db(&state, |db| db.list_favorites()).await
 }
 
 #[tauri::command]
@@ -86,22 +97,22 @@ async fn list_review_queue(
     state: State<'_, AppState>,
     due_only: bool,
 ) -> Result<Vec<SearchHit>, String> {
-    with_db(&state, |db| db.list_review_queue(due_only))
+    block_db(&state, move |db| db.list_review_queue(due_only)).await
 }
 
 #[tauri::command]
 async fn review_stats(state: State<'_, AppState>) -> Result<ReviewStats, String> {
-    with_db(&state, |db| db.review_stats())
+    block_db(&state, |db| db.review_stats()).await
 }
 
 #[tauri::command]
 async fn grade_review(state: State<'_, AppState>, id: i64, grade: i64) -> Result<(), String> {
-    with_db(&state, |db| db.grade_review(id, grade))
+    block_db(&state, move |db| db.grade_review(id, grade)).await
 }
 
 #[tauri::command]
 async fn list_packs(state: State<'_, AppState>) -> Result<Vec<PackInfo>, String> {
-    with_db(&state, |db| db.list_packs())
+    block_db(&state, |db| db.list_packs()).await
 }
 
 #[tauri::command]
@@ -113,7 +124,7 @@ async fn import_pack(
     let src = std::path::PathBuf::from(&path);
     let packs_dir = db::packs_dir(&app)?;
     let dest = db::copy_into_packs(&packs_dir, &src)?;
-    with_db_mut(&state, |db| packs::import_pack(db, &dest))
+    block_db_mut(&state, move |db| packs::import_pack(db, &dest)).await
 }
 
 #[tauri::command]
@@ -122,19 +133,17 @@ async fn set_pack_enabled(
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
-    with_db(&state, |db| db.pipe_enabled(&id, enabled))
+    block_db(&state, move |db| db.pipe_enabled(&id, enabled)).await
 }
 
 #[tauri::command]
 async fn remove_pack(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    with_db(&state, |db| packs::remove_pack(db, &id))
+    block_db(&state, move |db| packs::remove_pack(db, &id)).await
 }
 
 #[tauri::command]
 async fn export_pack(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
-    with_db(&state, |db| {
-        packs::export_pack(db, &id, std::path::Path::new(&path))
-    })
+    block_db(&state, move |db| packs::export_pack(db, &id, std::path::Path::new(&path))).await
 }
 
 #[tauri::command]
@@ -142,7 +151,7 @@ async fn add_entry(
     state: State<'_, AppState>,
     entry: packs::NewEntry,
 ) -> Result<packs::AddEntryResult, String> {
-    with_db_mut(&state, |db| packs::add_manual_entry(db, entry))
+    block_db_mut(&state, move |db| packs::add_manual_entry(db, entry)).await
 }
 
 #[tauri::command]
@@ -151,12 +160,12 @@ async fn set_gloss_override(
     id: i64,
     senses: Vec<String>,
 ) -> Result<EntryDetail, String> {
-    with_db(&state, |db| db.set_gloss_override(id, &senses))
+    block_db(&state, move |db| db.set_gloss_override(id, &senses)).await
 }
 
 #[tauri::command]
 async fn clear_gloss_override(state: State<'_, AppState>, id: i64) -> Result<EntryDetail, String> {
-    with_db(&state, |db| db.clear_gloss_override(id))
+    block_db(&state, move |db| db.clear_gloss_override(id)).await
 }
 
 #[tauri::command]
@@ -170,7 +179,7 @@ async fn translate_text(
     text: String,
     direction: String,
 ) -> Result<TranslateResult, String> {
-    with_db(&state, |db| Ok(translate::translate(db, &text, &direction)))
+    block_db(&state, move |db| Ok(translate::translate(db, &text, &direction))).await
 }
 
 #[tauri::command]
@@ -194,24 +203,26 @@ struct AppInfo {
 
 #[tauri::command]
 async fn app_info(app: AppHandle, state: State<'_, AppState>) -> Result<AppInfo, String> {
-    with_db(&state, |db| {
+    let data_dir = db::data_dir(&app)?.to_string_lossy().to_string();
+    block_db(&state, move |db| {
         Ok(AppInfo {
             core_version: db.core_version(),
             core_name: db.core_name(),
             entry_count: db.entry_count(),
-            data_dir: db::data_dir(&app)?.to_string_lossy().to_string(),
+            data_dir,
         })
     })
+    .await
 }
 
 #[tauri::command]
 async fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, String>, String> {
-    with_db(&state, |db| db.all_settings())
+    block_db(&state, |db| db.all_settings()).await
 }
 
 #[tauri::command]
 async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
-    with_db(&state, |db| db.set_setting(&key, &value))
+    block_db(&state, move |db| db.set_setting(&key, &value)).await
 }
 
 #[tauri::command]
@@ -220,7 +231,7 @@ async fn scan_packs(
     state: State<'_, AppState>,
 ) -> Result<Vec<ImportReport>, String> {
     let dir = db::packs_dir(&app)?;
-    with_db_mut(&state, |db| packs::scan_packs(db, &dir))
+    block_db_mut(&state, move |db| packs::scan_packs(db, &dir)).await
 }
 
 #[tauri::command]
@@ -233,7 +244,7 @@ fn open_data_dir(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn clear_favorites(state: State<'_, AppState>) -> Result<(), String> {
-    with_db(&state, |db| db.clear_favorites())
+    block_db(&state, |db| db.clear_favorites()).await
 }
 
 trait PipeEnabled {
@@ -309,7 +320,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             app.manage(AppState {
-                db: Mutex::new(None),
+                db: Arc::new(Mutex::new(None)),
             });
             app.manage(capture::CaptureStore::default());
             app.handle().plugin(

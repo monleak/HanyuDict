@@ -53,6 +53,13 @@ export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: P
         onStatus(ready.reason);
         return;
       }
+      if (ready.skipped > 0) {
+        onStatus(
+          mode === "pinyin"
+            ? `Bỏ ${ready.skipped} từ không có pinyin.`
+            : `Bỏ ${ready.skipped} từ không đủ 2 chữ Hán.`,
+        );
+      }
       setRun({ mode, cards: ready.cards });
     } catch (e) {
       onStatus(String(e));
@@ -105,10 +112,10 @@ export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: P
         </label>
         <div className="seg" role="group" aria-label="Chiều ôn">
           <button type="button" aria-pressed={dir === "zh-vi"} onClick={() => setDir("zh-vi")}>
-            Hán <Icon name="arrowRight" /> Việt
+            Từ <Icon name="arrowRight" /> Nghĩa
           </button>
           <button type="button" aria-pressed={dir === "vi-zh"} onClick={() => setDir("vi-zh")}>
-            Việt <Icon name="arrowRight" /> Hán
+            Nghĩa <Icon name="arrowRight" /> Từ
           </button>
         </div>
         <button type="button" className="primary" disabled={favorites.length === 0} onClick={() => void start()}>

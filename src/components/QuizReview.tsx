@@ -63,6 +63,7 @@ export default function QuizReview(props: ReviewSessionProps) {
         good={session.good}
         hard={session.hard}
         again={session.again}
+        slips={session.slips}
         onRestart={session.restart}
         onExit={onExit}
       />
@@ -111,7 +112,7 @@ export default function QuizReview(props: ReviewSessionProps) {
               onClick={() => choose(index)}
             >
               <kbd>{index + 1}</kbd>
-              <span>{choice.text}</span>
+              <span>{pick != null && (choice.correct || index === pick) ? choice.full : choice.text}</span>
             </button>
           );
         })}

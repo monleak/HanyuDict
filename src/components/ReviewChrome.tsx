@@ -62,11 +62,12 @@ type SummaryProps = {
   good: number;
   hard: number;
   again: number;
+  slips?: number;
   onRestart: () => void;
   onExit: () => void;
 };
 
-export function ReviewSummary({ total, good, hard, again, onRestart, onExit }: SummaryProps) {
+export function ReviewSummary({ total, good, hard, again, slips = 0, onRestart, onExit }: SummaryProps) {
   useExitOnEscape(onExit);
   return (
     <section className="flash">
@@ -90,6 +91,7 @@ export function ReviewSummary({ total, good, hard, again, onRestart, onExit }: S
             <b>{again}</b> chưa nhớ
           </li>
         </ul>
+        {slips > 0 ? <p className="muted">{slips} lần bấm chưa nhớ trong phiên</p> : null}
         <div className="flash-actions">
           <button type="button" className="ghost" onClick={onRestart}>
             <Icon name="rotate" />

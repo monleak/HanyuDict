@@ -58,6 +58,7 @@ export default function FlashCards({ cards, script, direction, onGrade, onExit, 
         good={session.good}
         hard={session.hard}
         again={session.again}
+        slips={session.slips}
         onRestart={session.restart}
         onExit={onExit}
       />

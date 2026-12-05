@@ -61,11 +61,14 @@ async function recognizeOne(blob: Blob): Promise<OcrRead> {
     throw mapOcrError(e);
   }
   try {
+    const started = Date.now();
     const primary = await scaleImage(blob, false);
-    const first = await runEngine(engine, primary);
+    const first = await runEngine(engine, primary, remaining(started));
     if (hanCount(first.text) > 0) return first;
+    const dark = (await meanLuminance(blob)) < 110;
+    if (!dark || remaining(started) < 1500) return first;
     const flipped = await scaleImage(blob, true);
-    const second = await runEngine(engine, flipped);
+    const second = await runEngine(engine, flipped, remaining(started));
     return hanCount(second.text) > 0 ? second : first;
   } catch (e) {
     enginePromise = null;
@@ -105,8 +108,36 @@ async function createEngine(): Promise<OcrEngine> {
   });
 }
 
-async function runEngine(engine: OcrEngine, blob: Blob): Promise<OcrRead> {
-  const result = await withTimeout(engine.recognize(blob, READ), RECOGNIZE_MS, SLOW);
+function remaining(started: number): number {
+  return Math.max(1, RECOGNIZE_MS - (Date.now() - started));
+}
+
+async function meanLuminance(blob: Blob): Promise<number> {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const width = Math.max(1, Math.min(48, bitmap.width));
+    const height = Math.max(1, Math.min(48, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return 255;
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    const data = ctx.getImageData(0, 0, width, height).data;
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < data.length; i += 16) {
+      sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+      count += 1;
+    }
+    return count ? sum / count : 255;
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function runEngine(engine: OcrEngine, blob: Blob, ms: number): Promise<OcrRead> {
+  const result = await withTimeout(engine.recognize(blob, READ), ms, SLOW);
   return toRead(result);
 }
 

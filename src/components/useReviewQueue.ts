@@ -5,9 +5,8 @@ import type { ReviewGrade, SearchHit } from "../lib/types";
 export function useReviewQueue(cards: SearchHit[], onGrade: (id: number, grade: ReviewGrade) => Promise<void>) {
   const [queue, setQueue] = useState(() => shuffle(cards));
   const [step, setStep] = useState(0);
-  const [again, setAgain] = useState(0);
-  const [hard, setHard] = useState(0);
-  const [good, setGood] = useState(0);
+  const [last, setLast] = useState<Map<number, ReviewGrade>>(() => new Map());
+  const [slips, setSlips] = useState(0);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const queueRef = useRef(queue);
@@ -15,7 +14,15 @@ export function useReviewQueue(cards: SearchHit[], onGrade: (id: number, grade: 
 
   const total = cards.length;
   const remaining = queue.length;
-  const progress = total === 0 ? 0 : Math.max(0, Math.min(100, Math.round(((total - remaining) / total) * 100)));
+  let good = 0;
+  let hard = 0;
+  let again = 0;
+  for (const grade of last.values()) {
+    if (grade === 3) good += 1;
+    else if (grade === 2) hard += 1;
+    else again += 1;
+  }
+  const progress = total === 0 ? 0 : Math.max(0, Math.min(100, Math.round(((good + hard) / total) * 100)));
 
   const gradeMany = useCallback(
     async (items: readonly { card: SearchHit; grade: ReviewGrade }[]) => {
@@ -35,9 +42,13 @@ export function useReviewQueue(cards: SearchHit[], onGrade: (id: number, grade: 
           }
         }
       } finally {
-        setAgain((n) => n + applied.filter((item) => item.grade === 1).length);
-        setHard((n) => n + applied.filter((item) => item.grade === 2).length);
-        setGood((n) => n + applied.filter((item) => item.grade === 3).length);
+        const fails = applied.filter((item) => item.grade === 1).length;
+        setLast((prev) => {
+          const next = new Map(prev);
+          for (const item of applied) next.set(item.card.id, item.grade);
+          return next;
+        });
+        if (fails > 0) setSlips((n) => n + fails);
         queueRef.current = nextQueue;
         setQueue(nextQueue);
         setStep((n) => n + 1);
@@ -58,9 +69,8 @@ export function useReviewQueue(cards: SearchHit[], onGrade: (id: number, grade: 
     queueRef.current = next;
     setQueue(next);
     setStep((n) => n + 1);
-    setAgain(0);
-    setHard(0);
-    setGood(0);
+    setLast(new Map());
+    setSlips(0);
   }, [cards]);
 
   return {
@@ -72,6 +82,7 @@ export function useReviewQueue(cards: SearchHit[], onGrade: (id: number, grade: 
     again,
     hard,
     good,
+    slips,
     busy,
     step,
     grade,

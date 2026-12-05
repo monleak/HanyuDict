@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
 pub struct Db {
@@ -205,7 +205,19 @@ fn restore_user_data(conn: &Connection, old: &Path) -> Result<(), String> {
     let _ = conn.execute_batch(
         "INSERT OR REPLACE INTO settings(key, value) SELECT key, value FROM old.settings;
          INSERT INTO history (query, entry_id, looked_up_at)
-           SELECT query, NULL, looked_up_at FROM old.history;
+           SELECT h.query,
+                  (
+                    SELECT e2.id
+                    FROM entries e2
+                    JOIN packs p2 ON p2.id = e2.pack_id
+                    JOIN old.entries be ON be.id = h.entry_id
+                    WHERE e2.simplified = be.simplified
+                      AND IFNULL(e2.pinyin_num, '') = IFNULL(be.pinyin_num, '')
+                    ORDER BY p2.priority DESC, e2.id
+                    LIMIT 1
+                  ),
+                  h.looked_up_at
+           FROM old.history h;
          INSERT OR REPLACE INTO packs (id, name, version, priority, enabled, imported_at, file_path, entry_count)
            SELECT id, name, version, priority, enabled, imported_at, file_path, entry_count
            FROM old.packs WHERE id NOT IN ('core', 'en-vi', 'zh-auto');
@@ -225,17 +237,29 @@ fn restore_user_data(conn: &Connection, old: &Path) -> Result<(), String> {
            JOIN entries e ON e.pack_id = be.pack_id AND e.simplified = be.simplified
              AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');
          INSERT OR IGNORE INTO favorites (entry_id, saved_at)
-           SELECT e.id, f.saved_at
+           SELECT picked.id, f.saved_at
            FROM old.favorites f
            JOIN old.entries be ON be.id = f.entry_id
-           JOIN entries e ON e.simplified = be.simplified
-             AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');
+           JOIN entries picked ON picked.id = (
+             SELECT e2.id FROM entries e2
+             JOIN packs p2 ON p2.id = e2.pack_id
+             WHERE e2.simplified = be.simplified
+               AND IFNULL(e2.pinyin_num,'') = IFNULL(be.pinyin_num,'')
+             ORDER BY p2.priority DESC, e2.id
+             LIMIT 1
+           );
          INSERT OR REPLACE INTO reviews (entry_id, ease, interval_days, reps, lapses, due_at, last_reviewed_at)
-           SELECT e.id, r.ease, r.interval_days, r.reps, r.lapses, r.due_at, r.last_reviewed_at
+           SELECT picked.id, r.ease, r.interval_days, r.reps, r.lapses, r.due_at, r.last_reviewed_at
            FROM old.reviews r
            JOIN old.entries be ON be.id = r.entry_id
-           JOIN entries e ON e.simplified = be.simplified
-             AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');",
+           JOIN entries picked ON picked.id = (
+             SELECT e2.id FROM entries e2
+             JOIN packs p2 ON p2.id = e2.pack_id
+             WHERE e2.simplified = be.simplified
+               AND IFNULL(e2.pinyin_num,'') = IFNULL(be.pinyin_num,'')
+             ORDER BY p2.priority DESC, e2.id
+             LIMIT 1
+           );",
     );
     let _ = conn.execute_batch(GLOSS_OVERRIDE_DDL);
     let has_overrides: i64 = conn
@@ -328,27 +352,128 @@ fn is_cjk_char(c: char) -> bool {
     (0x3400..=0x9FFF).contains(&u) || (0xF900..=0xFAFF).contains(&u)
 }
 
-pub fn jieba_with_terms(db: &Db) -> &'static jieba_rs::Jieba {
-    static JIEBA: OnceLock<jieba_rs::Jieba> = OnceLock::new();
-    JIEBA.get_or_init(|| {
-        let mut jieba = jieba_rs::Jieba::new();
-        if let Ok(mut stmt) = db.conn.prepare(
-            "SELECT simplified FROM entries WHERE pack_id = 'zh-auto' AND length(simplified) >= 2",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-                for word in rows.flatten() {
-                    if word.chars().count() >= 2 {
-                        jieba.add_word(&word, Some(300_000), None);
-                    }
-                }
-            }
+struct Segmenter {
+    jieba: jieba_rs::Jieba,
+    fingerprint: String,
+}
+
+static SEGMENTER: Mutex<Option<Segmenter>> = Mutex::new(None);
+
+fn pack_fingerprint(db: &Db) -> String {
+    db.conn
+        .query_row(
+            "SELECT COUNT(*), IFNULL(MAX(e.id), 0), IFNULL(SUM(LENGTH(e.simplified)), 0)
+             FROM entries e
+             JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+             WHERE e.pack_id NOT IN ('core', 'en-vi')",
+            [],
+            |r| Ok(format!("{}:{}:{}", r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+        )
+        .unwrap_or_else(|_| "0".into())
+}
+
+fn build_segmenter(db: &Db) -> jieba_rs::Jieba {
+    let mut jieba = jieba_rs::Jieba::new();
+    let Ok(mut stmt) = db.conn.prepare(
+        "SELECT e.simplified FROM entries e
+         JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+         WHERE e.pack_id NOT IN ('core', 'en-vi') AND length(e.simplified) >= 3",
+    ) else {
+        return jieba;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return jieba;
+    };
+    for word in rows.flatten() {
+        if word.chars().count() >= 2 {
+            jieba.add_word(&word, Some(300_000), None);
         }
-        jieba
-    })
+    }
+    jieba
+}
+
+pub fn cut_hanzi(db: &Db, text: &str) -> Vec<String> {
+    let fingerprint = pack_fingerprint(db);
+    let mut guard = SEGMENTER.lock().unwrap_or_else(|err| err.into_inner());
+    let stale = guard.as_ref().map(|seg| seg.fingerprint != fingerprint).unwrap_or(true);
+    if stale {
+        *guard = Some(Segmenter {
+            jieba: build_segmenter(db),
+            fingerprint,
+        });
+    }
+    guard
+        .as_ref()
+        .expect("segmenter")
+        .jieba
+        .cut(text, false)
+        .into_iter()
+        .map(|part| part.to_string())
+        .collect()
 }
 
 fn is_hanzi_query(q: &str) -> bool {
     q.chars().any(is_cjk_char)
+}
+
+fn first_clause(gloss: &str) -> &str {
+    gloss
+        .split(['；', ';', ',', '，', '/', '|'])
+        .next()
+        .unwrap_or(gloss)
+        .trim()
+}
+
+fn starts_phrase(gloss: &str, phrase: &str) -> bool {
+    let Some(rest) = gloss.strip_prefix(phrase) else {
+        return false;
+    };
+    match rest.chars().next() {
+        None => true,
+        Some(c) => !c.is_alphanumeric(),
+    }
+}
+
+fn gloss_rank(gloss: &str, phrase: &str, exact_only: bool) -> Option<(i32, usize)> {
+    let gloss = gloss.trim().to_lowercase();
+    let phrase = phrase.trim().to_lowercase();
+    if phrase.is_empty() {
+        return None;
+    }
+    let rank = if gloss == phrase {
+        0
+    } else if first_clause(&gloss) == phrase {
+        1
+    } else if starts_phrase(&gloss, &phrase) {
+        2
+    } else if !exact_only && gloss.contains(&phrase) {
+        3
+    } else {
+        return None;
+    };
+    Some((rank, gloss.chars().count()))
+}
+
+fn consider_vi_hit(
+    best: &mut Option<(i32, usize, SearchHit)>,
+    hit: SearchHit,
+    want_latin: bool,
+    phrase: &str,
+    exact_only: bool,
+) {
+    if is_hanzi_query(&hit.simplified) == want_latin {
+        return;
+    }
+    let Some((rank, len)) = gloss_rank(&hit.gloss, phrase, exact_only) else {
+        return;
+    };
+    let replace = match best {
+        None => true,
+        Some((best_rank, best_len, _)) => rank < *best_rank || (rank == *best_rank && len < *best_len),
+    };
+    if replace {
+        *best = Some((rank, len, hit));
+    }
 }
 
 fn is_cjk_punct(c: char) -> bool {
@@ -527,10 +652,9 @@ impl Db {
     }
 
     fn search_hanzi_sentence(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
-        let jieba = jieba_with_terms(self);
         let mut tokens: Vec<String> = Vec::new();
-        for word in jieba.cut(q, false) {
-            let token = trim_token(word);
+        for word in cut_hanzi(self, q) {
+            let token = trim_token(&word);
             if token.is_empty() {
                 continue;
             }
@@ -1150,64 +1274,77 @@ impl Db {
         })
     }
 
-    pub fn lookup_vi_to_zh(&self, phrase: &str) -> Option<SearchHit> {
-        self.lookup_vi(phrase, false)
-    }
-
-    pub fn lookup_vi_to_en(&self, phrase: &str) -> Option<SearchHit> {
-        self.lookup_vi(phrase, true)
-    }
-
-    fn lookup_vi(&self, phrase: &str, want_latin: bool) -> Option<SearchHit> {
-        if let Some(hit) = self.lookup_vi_override(phrase, want_latin) {
-            return Some(hit);
-        }
-        let like = format!("%{phrase}%");
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, s.gloss_vi, e.pack_id
-                 FROM senses s
-                 JOIN entries e ON e.id = s.entry_id
-                 JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
-                 WHERE s.gloss_vi LIKE ?1
-                 ORDER BY LENGTH(s.gloss_vi), p.priority DESC
-                 LIMIT 40",
-            )
-            .ok()?;
-        let rows = stmt.query_map(params![like], map_hit).ok()?;
-        for row in rows.flatten() {
-            if is_hanzi_query(&row.simplified) != want_latin {
-                return Some(row);
-            }
-        }
-        None
-    }
-
-    fn lookup_vi_override(&self, phrase: &str, want_latin: bool) -> Option<SearchHit> {
-        if phrase.trim().is_empty() || !self.gloss_override_table() {
+    pub fn lookup_vi_phrase(&self, phrase: &str, want_latin: bool, exact_only: bool) -> Option<SearchHit> {
+        let phrase = phrase.trim();
+        if phrase.is_empty() {
             return None;
         }
-        let like = format!("%{}%", like_escape(phrase.trim()));
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, o.gloss_vi, e.pack_id
-                 FROM gloss_overrides o
-                 JOIN entries e ON e.simplified = o.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '')
-                 JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
-                 WHERE o.gloss_vi LIKE ?1 ESCAPE '\\'
-                 ORDER BY LENGTH(o.gloss_vi), p.priority DESC, o.ord
-                 LIMIT 40",
-            )
-            .ok()?;
-        let rows = stmt.query_map(params![like], map_hit).ok()?;
-        for row in rows.flatten() {
-            if is_hanzi_query(&row.simplified) != want_latin {
-                return Some(row);
-            }
+        let pattern = if exact_only {
+            format!("{}%", like_escape(phrase))
+        } else {
+            format!("%{}%", like_escape(phrase))
+        };
+        let mut best: Option<(i32, usize, SearchHit)> = None;
+        self.collect_vi_overrides(&pattern, want_latin, phrase, exact_only, &mut best);
+        self.collect_vi_senses(&pattern, want_latin, phrase, exact_only, &mut best);
+        best.map(|(_, _, hit)| hit)
+    }
+
+    fn collect_vi_overrides(
+        &self,
+        pattern: &str,
+        want_latin: bool,
+        phrase: &str,
+        exact_only: bool,
+        best: &mut Option<(i32, usize, SearchHit)>,
+    ) {
+        if !self.gloss_override_table() {
+            return;
         }
-        None
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, o.gloss_vi, e.pack_id
+             FROM gloss_overrides o
+             JOIN entries e ON e.simplified = o.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '')
+             JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+             WHERE o.gloss_vi LIKE ?1 ESCAPE '\\'
+             ORDER BY LENGTH(o.gloss_vi), p.priority DESC, o.ord
+             LIMIT 40",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map(params![pattern], map_hit) else {
+            return;
+        };
+        for row in rows.flatten() {
+            consider_vi_hit(best, row, want_latin, phrase, exact_only);
+        }
+    }
+
+    fn collect_vi_senses(
+        &self,
+        pattern: &str,
+        want_latin: bool,
+        phrase: &str,
+        exact_only: bool,
+        best: &mut Option<(i32, usize, SearchHit)>,
+    ) {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, s.gloss_vi, e.pack_id
+             FROM senses s
+             JOIN entries e ON e.id = s.entry_id
+             JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+             WHERE s.gloss_vi LIKE ?1 ESCAPE '\\'
+             ORDER BY LENGTH(s.gloss_vi), p.priority DESC
+             LIMIT 40",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map(params![pattern], map_hit) else {
+            return;
+        };
+        for row in rows.flatten() {
+            consider_vi_hit(best, row, want_latin, phrase, exact_only);
+        }
     }
 
     pub fn rebuild_fts(&self) -> Result<(), String> {
@@ -1279,7 +1416,12 @@ impl Db {
 
     pub fn entry_count(&self) -> i64 {
         self.conn
-            .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM entries e
+                 JOIN packs p ON p.id = e.pack_id AND p.enabled = 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(0)
     }
 
@@ -1366,7 +1508,7 @@ impl Db {
                 reps = 0;
                 interval = 0;
                 ease = (ease - 0.2).max(1.3);
-                (now + Duration::minutes(10)).format("%Y-%m-%d %H:%M:%S").to_string()
+                now.format("%Y-%m-%d %H:%M:%S").to_string()
             }
             2 => {
                 ease = (ease - 0.15).max(1.3);

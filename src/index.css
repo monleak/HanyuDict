@@ -497,23 +497,68 @@ button.primary:focus-visible,
 .hit.multi {
   grid-template-areas: "hanzi reads hsk";
   align-items: center;
+  cursor: default;
 }
 .hit .reads {
   grid-area: reads;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  column-gap: 8px;
   row-gap: 4px;
-  align-items: baseline;
   min-width: 0;
   color: inherit;
   white-space: normal;
   overflow: visible;
 }
-.hit .reads .read { display: contents; }
-.hit .reads i,
+.hit .reads .read {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  align-items: center;
+  width: 100%;
+  min-height: 32px;
+  margin: 0;
+  padding: 4px 8px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: inherit;
+  cursor: pointer;
+}
+.hit .reads .read i,
 .hit .reads .read > span { grid-area: auto; }
+.hit .reads .read i { color: var(--seal); font-style: normal; }
 .hit .reads .read > span { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hit .reads .read:hover,
+.hit .reads .read.on {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(239, 35, 60, 0.45);
+}
+.reading-switch {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  margin: 0 0 4px;
+  padding: 4px 8px;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  color: inherit;
+}
+.reading-switch .py { margin: 0; }
+.reading-switch small { color: var(--muted); font-size: 12px; }
+.reading-switch:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(239, 35, 60, 0.35);
+}
+.hit .reads .read:focus-visible,
+.reading-switch:focus-visible {
+  outline: none;
+  border-color: var(--seal);
+  box-shadow: 0 0 0 3px rgba(239, 35, 60, 0.18);
+}
 .reading + .reading { margin-top: 14px; }
 .hit.on, .hit:hover {
   background: rgba(239, 35, 60, 0.08);
@@ -1147,6 +1192,8 @@ html.cap-html #root,
   opacity: 0.45;
   color: var(--ink);
   cursor: default;
+  white-space: normal;
+  overflow: visible;
 }
 .match-pair.is-wrong { border-color: var(--seal); animation: match-shake 0.1s linear; }
 

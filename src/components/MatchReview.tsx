@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { directionLabel, faceText, modeLabel, shuffle } from "../lib/review";
+import { choiceLabel, directionLabel, faceText, modeLabel, shuffle } from "../lib/review";
 import type { ReviewGrade, SearchHit } from "../lib/types";
 import { ReviewFrame, ReviewSummary, type ReviewSessionProps } from "./ReviewChrome";
 import { useReviewQueue } from "./useReviewQueue";
@@ -68,8 +68,7 @@ export default function MatchReview({ cards, script, direction, onGrade, onExit 
       return;
     }
     const missed = view.missed.includes(nextLeft) ? view.missed : [...view.missed, nextLeft];
-    const withRight = missed.includes(nextRight) ? missed : [...missed, nextRight];
-    setPlay({ ...view, leftId: null, rightId: null, missed: withRight, shake: [nextLeft, nextRight] });
+    setPlay({ ...view, leftId: null, rightId: null, missed, shake: [nextLeft, nextRight] });
     if (timer.current != null) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       setPlay((current) => (current.step === view.step ? { ...current, shake: [] } : current));
@@ -83,6 +82,7 @@ export default function MatchReview({ cards, script, direction, onGrade, onExit 
         good={session.good}
         hard={session.hard}
         again={session.again}
+        slips={session.slips}
         onRestart={session.restart}
         onExit={onExit}
       />
@@ -90,6 +90,10 @@ export default function MatchReview({ cards, script, direction, onGrade, onExit 
   }
 
   const hanziLeft = direction === "zh-vi";
+  function pairText(card: (typeof cards)[number], face: "source" | "target", done: boolean) {
+    const full = faceText(card, direction, script, face);
+    return done ? full : choiceLabel(card, direction, script, face);
+  }
 
   return (
     <ReviewFrame
@@ -103,7 +107,8 @@ export default function MatchReview({ cards, script, direction, onGrade, onExit 
           {view.cards.map((card) => (
             <PairButton
               key={card.id}
-              text={faceText(card, direction, script, "source")}
+              text={pairText(card, "source", view.solved.includes(card.id))}
+              title={faceText(card, direction, script, "source")}
               hanzi={hanziLeft}
               pressed={view.leftId === card.id}
               done={view.solved.includes(card.id)}
@@ -116,7 +121,8 @@ export default function MatchReview({ cards, script, direction, onGrade, onExit 
           {view.right.map((card) => (
             <PairButton
               key={card.id}
-              text={faceText(card, direction, script, "target")}
+              text={pairText(card, "target", view.solved.includes(card.id))}
+              title={faceText(card, direction, script, "target")}
               hanzi={!hanziLeft}
               pressed={view.rightId === card.id}
               done={view.solved.includes(card.id)}
@@ -132,6 +138,7 @@ export default function MatchReview({ cards, script, direction, onGrade, onExit 
 
 function PairButton({
   text,
+  title,
   hanzi,
   pressed,
   done,
@@ -139,6 +146,7 @@ function PairButton({
   onClick,
 }: {
   text: string;
+  title: string;
   hanzi: boolean;
   pressed: boolean;
   done: boolean;
@@ -151,7 +159,7 @@ function PairButton({
       className={`match-pair${hanzi ? " han" : ""}${pressed ? " is-on" : ""}${done ? " is-done" : ""}${wrong ? " is-wrong" : ""}`}
       aria-pressed={pressed}
       disabled={done}
-      title={text}
+      title={title}
       onClick={onClick}
     >
       {text}

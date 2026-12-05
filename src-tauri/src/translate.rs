@@ -52,7 +52,7 @@ pub fn translate(db: &Db, text: &str, direction: &str) -> TranslateResult {
 }
 
 fn translate_zh_vi(db: &Db, text: &str) -> TranslateResult {
-    let words = crate::db::jieba_with_terms(db).cut(text, false);
+    let words = crate::db::cut_hanzi(db, text);
     let mut out = Vec::new();
     let mut segments = Vec::new();
     for w in words {
@@ -65,7 +65,7 @@ fn translate_zh_vi(db: &Db, text: &str) -> TranslateResult {
             });
             continue;
         }
-        if let Some((id, _, gloss)) = db.lookup_word(w) {
+        if let Some((id, _, gloss)) = db.lookup_word(&w) {
             let dst = first_gloss(&gloss);
             out.push(dst.clone());
             segments.push(TranslateSegment {
@@ -120,39 +120,51 @@ fn translate_vi_en(db: &Db, text: &str) -> TranslateResult {
     translate_vi_target(db, text, true)
 }
 
+fn clean_vi_token(token: &str) -> String {
+    token
+        .trim_matches(|c: char| {
+            c.is_ascii_punctuation()
+                || "，。！？、；：“”‘’「」『』（）《》【】…—–～·．‧　".contains(c)
+        })
+        .to_string()
+}
+
 fn translate_vi_target(db: &Db, text: &str, to_en: bool) -> TranslateResult {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
     let mut out = Vec::new();
     let mut segments = Vec::new();
-    for token in text.split_whitespace() {
-        let clean = token.trim_matches(|c: char| c.is_ascii_punctuation());
-        if clean.is_empty() {
-            out.push(token.to_string());
-            segments.push(TranslateSegment {
-                src: token.to_string(),
-                dst: token.to_string(),
-                entry_id: None,
-            });
-            continue;
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut matched: Option<(usize, crate::db::SearchHit)> = None;
+        let max = (tokens.len() - i).min(4);
+        for len in (1..=max).rev() {
+            let parts: Vec<String> = tokens[i..i + len].iter().map(|token| clean_vi_token(token)).collect();
+            if parts.iter().any(|part| part.is_empty()) {
+                continue;
+            }
+            let phrase = parts.join(" ");
+            if let Some(hit) = db.lookup_vi_phrase(&phrase, to_en, len > 1) {
+                matched = Some((len, hit));
+                break;
+            }
         }
-        let hit = if to_en {
-            db.lookup_vi_to_en(clean)
-        } else {
-            db.lookup_vi_to_zh(clean)
-        };
-        if let Some(hit) = hit {
+        if let Some((len, hit)) = matched {
+            let src = tokens[i..i + len].join(" ");
             out.push(hit.simplified.clone());
             segments.push(TranslateSegment {
-                src: clean.to_string(),
+                src,
                 dst: hit.simplified,
                 entry_id: Some(hit.id),
             });
+            i += len;
         } else {
-            out.push(token.to_string());
+            out.push(tokens[i].to_string());
             segments.push(TranslateSegment {
-                src: token.to_string(),
-                dst: token.to_string(),
+                src: tokens[i].to_string(),
+                dst: tokens[i].to_string(),
                 entry_id: None,
             });
+            i += 1;
         }
     }
     TranslateResult {
@@ -223,6 +235,39 @@ fn translate_en_vi(db: &Db, text: &str) -> TranslateResult {
 
 fn is_cjk_str(s: &str) -> bool {
     s.chars().any(is_cjk)
+}
+
+#[cfg(test)]
+mod vi_phrase {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn mem() -> Db {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE packs (id TEXT PRIMARY KEY, name TEXT, priority INTEGER, enabled INTEGER);
+             CREATE TABLE entries (
+               id INTEGER PRIMARY KEY, simplified TEXT, traditional TEXT, pinyin TEXT,
+               pinyin_num TEXT, hsk INTEGER, pack_id TEXT
+             );
+             CREATE TABLE senses (
+               id INTEGER PRIMARY KEY, entry_id INTEGER, gloss_vi TEXT, source TEXT, ord INTEGER
+             );
+             INSERT INTO packs VALUES ('core', 'Lõi', 10, 1);
+             INSERT INTO entries (id, simplified, pack_id) VALUES (1, '变频器', 'core'), (2, '变', 'core');
+             INSERT INTO senses (entry_id, gloss_vi, ord) VALUES (1, 'biến tần', 0), (2, 'biến', 0);",
+        )
+        .unwrap();
+        Db { conn }
+    }
+
+    #[test]
+    fn keeps_a_two_word_vietnamese_phrase() {
+        let result = translate(&mem(), "biến tần hỏng", "vi-zh");
+        assert_eq!(result.segments[0].src, "biến tần");
+        assert_eq!(result.segments[0].dst, "变频器");
+        assert_eq!(result.segments.len(), 2);
+    }
 }
 
 pub fn convert_script(text: &str, to: &str) -> String {

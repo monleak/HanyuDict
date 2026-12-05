@@ -2,11 +2,13 @@ import type { TranslateDir } from "./types";
 
 type Translator = (text: string) => Promise<string>;
 
+export type NeuralResult = { text: string; truncated: boolean };
+
 let ready: Promise<boolean> | null = null;
-let zhVi: Translator | null = null;
-let viZh: Translator | null = null;
-let enVi: Translator | null = null;
-let viEn: Translator | null = null;
+let zhEn: Promise<Translator> | null = null;
+let enVi: Promise<Translator> | null = null;
+let viEn: Promise<Translator> | null = null;
+let enZh: Promise<Translator> | null = null;
 
 async function exists(url: string): Promise<boolean> {
   try {
@@ -65,30 +67,61 @@ async function loadPipe(name: string): Promise<Translator> {
   };
 }
 
-async function ensure(): Promise<boolean> {
-  if (!(await neuralAvailable())) return false;
-  if (!enVi) enVi = await loadPipe("opus-mt-en-vi");
-  if (!viEn) viEn = await loadPipe("opus-mt-vi-en");
-  if (!zhVi) {
-    const a = await loadPipe("opus-mt-zh-en");
-    zhVi = async (t) => enVi!(await a(t));
-  }
-  if (!viZh) {
-    const b = await loadPipe("opus-mt-en-zh");
-    viZh = async (t) => b(await viEn!(t));
-  }
-  return true;
+function cachedPipe(
+  slot: Promise<Translator> | null,
+  name: string,
+  read: () => Promise<Translator> | null,
+  write: (next: Promise<Translator> | null) => void,
+): Promise<Translator> {
+  if (slot) return slot;
+  const pending = loadPipe(name);
+  write(pending);
+  pending.catch(() => {
+    if (read() === pending) write(null);
+  });
+  return pending;
 }
 
-export async function neuralTranslate(text: string, direction: TranslateDir): Promise<string | null> {
+async function translatorFor(direction: TranslateDir): Promise<Translator | null> {
+  if (!(await neuralAvailable())) return null;
+  if (direction === "en-vi") {
+    return cachedPipe(enVi, "opus-mt-en-vi", () => enVi, (next) => {
+      enVi = next;
+    });
+  }
+  if (direction === "vi-en") {
+    return cachedPipe(viEn, "opus-mt-vi-en", () => viEn, (next) => {
+      viEn = next;
+    });
+  }
+  if (direction === "vi-zh") {
+    const fromVi = cachedPipe(viEn, "opus-mt-vi-en", () => viEn, (next) => {
+      viEn = next;
+    });
+    const toZh = cachedPipe(enZh, "opus-mt-en-zh", () => enZh, (next) => {
+      enZh = next;
+    });
+    const [left, right] = await Promise.all([fromVi, toZh]);
+    return async (text) => right(await left(text));
+  }
+  const fromZh = cachedPipe(zhEn, "opus-mt-zh-en", () => zhEn, (next) => {
+    zhEn = next;
+  });
+  const toVi = cachedPipe(enVi, "opus-mt-en-vi", () => enVi, (next) => {
+    enVi = next;
+  });
+  const [left, right] = await Promise.all([fromZh, toVi]);
+  return async (text) => right(await left(text));
+}
+
+export async function neuralTranslate(text: string, direction: TranslateDir): Promise<NeuralResult | null> {
   try {
-    if (!(await ensure())) return null;
-    const fn =
-      direction === "vi-zh" ? viZh : direction === "en-vi" ? enVi : direction === "vi-en" ? viEn : zhVi;
+    const fn = await translatorFor(direction);
     if (!fn) return null;
-    const t = text.trim();
-    if (!t) return "";
-    return (await fn(t.slice(0, 800))).trim();
+    const full = text.trim();
+    if (!full) return { text: "", truncated: false };
+    const truncated = full.length > 800;
+    return { text: (await fn(full.slice(0, 800))).trim(), truncated };
   } catch (e) {
     console.warn("neural translate failed", e);
     return null;
