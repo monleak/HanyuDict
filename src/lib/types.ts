@@ -96,6 +96,10 @@ export type ReviewStats = {
 
 export type ReviewDir = "zh-vi" | "vi-zh";
 
+export type ReviewGrade = 1 | 2 | 3;
+
+export type ReviewMode = "flash" | "quiz" | "pinyin" | "match" | "scramble";
+
 export type TranslateDir = "zh-vi" | "vi-zh" | "en-vi" | "vi-en";
 
 export type Tab = "search" | "translate" | "favorites" | "packs" | "settings";

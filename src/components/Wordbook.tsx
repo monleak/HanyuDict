@@ -1,8 +1,14 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
-import type { ReviewDir, ReviewStats, SearchHit } from "../lib/types";
+import { prepareReview, REVIEW_MODES } from "../lib/review";
+import type { ReviewDir, ReviewMode, ReviewStats, SearchHit } from "../lib/types";
 import { isLatinHead } from "../lib/types";
 import FlashCards from "./FlashCards";
+import MatchReview from "./MatchReview";
+import PinyinReview from "./PinyinReview";
+import QuizReview from "./QuizReview";
+import type { ReviewSessionProps } from "./ReviewChrome";
+import ScrambleReview from "./ScrambleReview";
 import Icon from "./Icon";
 
 type Props = {
@@ -16,7 +22,8 @@ export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: P
   const [stats, setStats] = useState<ReviewStats>({ total: favorites.length, due: favorites.length });
   const [dueOnly, setDueOnly] = useState(true);
   const [dir, setDir] = useState<ReviewDir>("zh-vi");
-  const [queue, setQueue] = useState<SearchHit[] | null>(null);
+  const [mode, setMode] = useState<ReviewMode>("flash");
+  const [run, setRun] = useState<{ mode: ReviewMode; cards: SearchHit[] } | null>(null);
 
   async function refreshStats() {
     try {
@@ -41,34 +48,49 @@ export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: P
         );
         return;
       }
-      setQueue(cards);
+      const ready = prepareReview(cards, mode, script);
+      if (ready.reason) {
+        onStatus(ready.reason);
+        return;
+      }
+      setRun({ mode, cards: ready.cards });
     } catch (e) {
       onStatus(String(e));
     }
   }
 
-  if (queue) {
-    return (
-      <FlashCards
-        cards={queue}
-        script={script}
-        direction={dir}
-        onGrade={(id, grade) => api.gradeReview(id, grade)}
-        onExit={() => {
-          setQueue(null);
-          void refreshStats();
-        }}
-        onOpenEntry={(id) => {
-          setQueue(null);
-          onOpenEntry(id);
-        }}
-      />
-    );
+  if (run) {
+    const props: ReviewSessionProps = {
+      cards: run.cards,
+      script,
+      direction: dir,
+      onGrade: (id, grade) => api.gradeReview(id, grade),
+      onExit: () => {
+        setRun(null);
+        void refreshStats();
+      },
+      onOpenEntry: (id) => {
+        setRun(null);
+        onOpenEntry(id);
+      },
+    };
+    if (run.mode === "quiz") return <QuizReview {...props} />;
+    if (run.mode === "pinyin") return <PinyinReview {...props} />;
+    if (run.mode === "match") return <MatchReview {...props} />;
+    if (run.mode === "scramble") return <ScrambleReview {...props} />;
+    return <FlashCards {...props} />;
   }
 
   return (
     <section className="wordbook">
       <header className="toolbar">
+        <div className="seg wordbook-modes" role="group" aria-label="Dạng ôn">
+          {REVIEW_MODES.map((item) => (
+            <button key={item.id} type="button" aria-pressed={mode === item.id} onClick={() => setMode(item.id)}>
+              {item.label}
+            </button>
+          ))}
+        </div>
         <span className="muted">
           {favorites.length} từ
           {stats.due > 0
@@ -96,13 +118,13 @@ export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: P
       </header>
       <div className="list">
         {favorites.length === 0 && (
-          <p className="muted pad">Chưa lưu từ nào. Khi tra từ, bấm «Lưu vào sổ từ» rồi ôn flash card tại đây.</p>
+          <p className="muted pad">Chưa lưu từ nào. Khi tra từ, bấm «Lưu vào sổ từ» rồi ôn tại đây.</p>
         )}
         {favorites.map((h) => (
           <button key={h.id} className={isLatinHead(h.simplified) ? "hit latin" : "hit"} type="button" onClick={() => onOpenEntry(h.id)}>
             <b>{script === "hant" ? h.traditional || h.simplified : h.simplified}</b>
             <i>{h.pinyin}</i>
-            {h.hsk ? <em>HSK {h.hsk}</em> : h.packId === "en-vi" ? <em>EN–VI</em> : null}
+            {h.hsk ? <em>HSK {h.hsk}</em> : h.packId === "en-vi" ? <em>EN–VI</em> : h.packId === "zh-auto" ? <em>TĐH</em> : null}
             <span>{h.gloss}</span>
           </button>
         ))}

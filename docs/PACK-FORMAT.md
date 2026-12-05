@@ -35,7 +35,7 @@ Hai kiểu:
 
 - `locale`: `zh-vi` (mặc định) hoặc `en-vi`. Gói Anh–Việt đặt headword tiếng Anh vào `simplified`, nghĩa Việt vào `senses`.
 - `mode`: `upsert` (thêm + ghi đè theo gói này) hoặc `add_only` (bỏ qua nếu lõi đã có chữ).
-- `priority`: số cao thắng khi trùng headword với gói user khác. Lõi Hán–Việt luôn `0`; gói Anh–Việt bundled là `50`.
+- `priority`: số cao thắng khi trùng headword với gói khác. Lõi Hán–Việt là `0`, gói tự động hoá đi kèm là `40`, gói Anh–Việt đi kèm là `50`.
 
 ## CSV
 

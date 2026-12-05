@@ -7,5 +7,8 @@ the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
 
 Dictionary data (CVDICT / CEDICT) is licensed separately under CC BY-SA 4.0.
+The English–Vietnamese lexicon from the Free Vietnamese Dictionary Project
+(Ho Ngoc Duc) is GNU GPL. The automation glossaries compiled for this project
+follow the same GPL-3.0-or-later terms as the program. See CREDITS.md.
 Handwriting matcher (HanziLookupJS) is GPL; MMAH-derived stroke data follows
 the Arphic Public License. See CREDITS.md.

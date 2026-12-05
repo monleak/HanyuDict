@@ -11,7 +11,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import zhconv
+
+from en_open import load_fvdp, merge_entries
 from en_vi_entries import iter_entries as iter_en_vi
+from zh_auto_terms import load_terms
 RAW = ROOT / "data" / "raw"
 OUT = ROOT / "src-tauri" / "resources" / "core.sqlite"
 CVDICT = RAW / "CVDICT.u8"
@@ -260,7 +264,89 @@ def attach_examples(conn: sqlite3.Connection) -> int:
     return len(rows)
 
 
-CORE_VERSION = "3"
+def _norm_gloss(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+def _gloss_covered(new: str, olds: list[str]) -> bool:
+    token = _norm_gloss(new)
+    if not token:
+        return True
+    for old in olds:
+        other = _norm_gloss(old)
+        if not other:
+            continue
+        if token == other or token in other:
+            return True
+    return False
+
+
+def build_zh_auto(seen: dict[tuple[str, str], int], entry_rows: list, sense_rows: list, next_id: int):
+    """Specialty senses win the headword; CVDICT senses stay behind them."""
+    by_eid = {row[0]: row for row in entry_rows}
+    by_simp: dict[str, list[int]] = {}
+    for (simp, _numbered), eid in seen.items():
+        by_simp.setdefault(simp, []).append(eid)
+    core_senses: dict[int, list[str]] = {}
+    for eid, gloss, _source, _ord in sense_rows:
+        core_senses.setdefault(eid, []).append(gloss)
+
+    rows = []
+    senses = []
+    examples = []
+    overlay_pairs = []
+    added = 0
+    overlaid = 0
+    for simp, py, glosses, samples in load_terms():
+        marked, numbered, norm = pinyin_forms(py)
+        cands = by_simp.get(simp, [])
+        core_eid = None
+        if len(cands) == 1:
+            core_eid = cands[0]
+        else:
+            for eid in cands:
+                if by_eid[eid][4] == numbered or by_eid[eid][5] == norm:
+                    core_eid = eid
+                    break
+        if core_eid is None:
+            trad = zhconv.convert(simp, "zh-hant")
+            hsk = None
+            fresh = glosses
+            kept: list[str] = []
+            added += 1
+        else:
+            base = core_senses.get(core_eid, [])
+            fresh = []
+            for gloss in glosses:
+                if not _gloss_covered(gloss, base) and not _gloss_covered(gloss, fresh):
+                    fresh.append(gloss)
+            if not fresh:
+                continue
+            _eid, _simp, trad, marked, numbered, norm, hsk, _pack = by_eid[core_eid]
+            if not trad:
+                trad = zhconv.convert(simp, "zh-hant")
+            kept = []
+            for gloss in base:
+                if _gloss_covered(gloss, fresh):
+                    continue
+                kept.append(gloss)
+                if len(fresh) + len(kept) >= 8:
+                    break
+            overlaid += 1
+        eid = next_id
+        next_id += 1
+        if core_eid is not None:
+            overlay_pairs.append((eid, core_eid))
+        rows.append((eid, simp, trad, marked, numbered, norm, hsk, "zh-auto"))
+        for i, gloss in enumerate([*fresh, *kept]):
+            source = "zh-auto" if i < len(fresh) else "cvdict"
+            senses.append((eid, gloss, source, i))
+        for zh, vi in samples:
+            examples.append((eid, zh, vi, "zh-auto"))
+    return rows, senses, examples, overlay_pairs, next_id, added, overlaid
+
+
+CORE_VERSION = "5"
 
 
 def main() -> int:
@@ -319,15 +405,38 @@ def main() -> int:
         sense_rows,
     )
 
+    zh_rows, zh_senses, zh_examples, overlay_pairs, next_id, zh_new, zh_over = build_zh_auto(
+        seen, entry_rows, sense_rows, next_id
+    )
     conn.execute(
         "INSERT INTO packs (id, name, version, priority, enabled, imported_at) "
-        "VALUES ('en-vi', 'Từ điển Anh–Việt (tự động hoá)', 1, 50, 1, datetime('now'))"
+        "VALUES ('zh-auto', 'Từ điển tự động hoá (Trung–Việt)', 1, 40, 1, datetime('now'))"
+    )
+    conn.executemany(
+        "INSERT INTO entries (id, simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, pack_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        zh_rows,
+    )
+    conn.executemany(
+        "INSERT INTO senses (entry_id, gloss_vi, source, ord) VALUES (?, ?, ?, ?)",
+        zh_senses,
+    )
+    if zh_examples:
+        conn.executemany(
+            "INSERT INTO examples (entry_id, zh, vi, source) VALUES (?, ?, ?, ?)",
+            zh_examples,
+        )
+
+    conn.execute(
+        "INSERT INTO packs (id, name, version, priority, enabled, imported_at) "
+        "VALUES ('en-vi', 'Từ điển Anh–Việt', 1, 50, 1, datetime('now'))"
     )
     en_rows = []
     en_senses = []
     en_examples = []
     en_count = 0
-    for head, senses, examples in iter_en_vi():
+    en_entries = merge_entries(iter_en_vi(), load_fvdp())
+    for head, senses, examples in en_entries:
         eid = next_id
         next_id += 1
         en_count += 1
@@ -362,17 +471,26 @@ def main() -> int:
         """
     )
     n_ex = attach_examples(conn)
+    if overlay_pairs:
+        conn.executemany(
+            "INSERT INTO examples (entry_id, zh, vi, source) "
+            "SELECT ?, zh, vi, source FROM examples WHERE entry_id = ? LIMIT 2",
+            overlay_pairs,
+        )
     conn.execute("UPDATE packs SET entry_count = ? WHERE id = 'core'", (len(entry_rows),))
+    conn.execute("UPDATE packs SET entry_count = ? WHERE id = 'zh-auto'", (len(zh_rows),))
     conn.execute("UPDATE packs SET entry_count = ? WHERE id = 'en-vi'", (en_count,))
     conn.execute("INSERT INTO meta(key, value) VALUES ('core_version', ?)", (CORE_VERSION,))
     conn.execute(
-        "INSERT INTO meta(key, value) VALUES ('core_name', 'CVDICT + HSK + Tatoeba + Anh–Việt')"
+        "INSERT INTO meta(key, value) VALUES ('core_name', 'CVDICT + HSK + tự động hoá + Anh–Việt')"
     )
     conn.commit()
     conn.close()
     print(
-        f"Wrote {OUT} with {len(entry_rows)} ZH–VI, {en_count} EN–VI, {len(sense_rows) + len(en_senses)} senses, "
-        f"{n_ex} examples, HSK tags={len(hsk)}, version={CORE_VERSION}"
+        f"Wrote {OUT} with {len(entry_rows)} CVDICT, {len(zh_rows)} ZH automation "
+        f"({zh_new} new, {zh_over} merged), {en_count} EN–VI, "
+        f"{len(sense_rows) + len(zh_senses) + len(en_senses)} senses, "
+        f"{n_ex} Tatoeba examples, HSK tags={len(hsk)}, version={CORE_VERSION}"
     )
     return 0
 

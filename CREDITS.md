@@ -9,9 +9,14 @@ HanyuDict phân phối dữ liệu của bên thứ ba. Giữ nguyên ghi nhận
 
 Nghĩa tiếng Việt trong lõi đến từ CVDICT (dịch từ CEDICT, đã rà soát một phần). Có thể còn sai; hãy bổ sung bằng gói local.
 
-## Anh–Việt / tự động hoá
+## Tự động hoá (Trung–Việt)
 
-Gói bundled `en-vi` do HanyuDict biên soạn: từ vựng Anh–Việt thông dụng và thuật ngữ tự động hoá công nghiệp (PLC, SCADA, DCS, instrument, điện, pneumatics, motion, mạng hiện trường, an toàn chức năng, ISA-5.1…). Không lấy từ từ điển thương mại.
+Gói `zh-auto` do HanyuDict biên soạn: thuật ngữ xưởng và chữ trên màn hình máy (PLC, biến tần, servo, khí nén, thuỷ lực, đo lường, HMI, an toàn, truyền thông). Khi chữ đã có trong CVDICT, nghĩa chuyên ngành được xếp trước và nghĩa cũ được giữ. Không chép từ điển của hãng.
+
+## Anh–Việt
+
+- **Free Vietnamese Dictionary Project** — Hồ Ngọc Đức, GNU GPL. Bản `anhviet109K` (hơn 100.000 mục Anh–Việt).
+- Phần thuật ngữ tự động hoá công nghiệp (PLC, SCADA, DCS, instrument, điện, khí nén, motion, mạng hiện trường, an toàn chức năng, ISA-5.1…) do HanyuDict biên soạn và gộp vào cùng gói `en-vi`. Không lấy từ từ điển thương mại.
 
 ## Viết tay
 

@@ -726,7 +726,7 @@ function App() {
                       {single ? (
                         <>
                           <i>{single.pinyin}</i>
-                          {hsk ? <em>HSK {hsk}</em> : single.packId === "en-vi" ? <em>EN–VI</em> : null}
+                          {hsk ? <em>HSK {hsk}</em> : single.packId === "en-vi" ? <em>EN–VI</em> : single.packId === "zh-auto" ? <em>TĐH</em> : null}
                           <span>{single.gloss}</span>
                         </>
                       ) : (
@@ -963,7 +963,7 @@ function App() {
                         <Icon name="upload" />
                         Xuất
                       </button>
-                      {p.id !== "core" && p.id !== "en-vi" && (
+                      {p.id !== "core" && p.id !== "en-vi" && p.id !== "zh-auto" && (
                         <button
                           type="button"
                           onClick={() =>

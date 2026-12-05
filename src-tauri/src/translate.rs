@@ -52,9 +52,7 @@ pub fn translate(db: &Db, text: &str, direction: &str) -> TranslateResult {
 }
 
 fn translate_zh_vi(db: &Db, text: &str) -> TranslateResult {
-    static JIEBA: std::sync::OnceLock<jieba_rs::Jieba> = std::sync::OnceLock::new();
-    let jieba = JIEBA.get_or_init(jieba_rs::Jieba::new);
-    let words = jieba.cut(text, false);
+    let words = crate::db::jieba_with_terms(db).cut(text, false);
     let mut out = Vec::new();
     let mut segments = Vec::new();
     for w in words {

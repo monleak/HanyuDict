@@ -208,20 +208,20 @@ fn restore_user_data(conn: &Connection, old: &Path) -> Result<(), String> {
            SELECT query, NULL, looked_up_at FROM old.history;
          INSERT OR REPLACE INTO packs (id, name, version, priority, enabled, imported_at, file_path, entry_count)
            SELECT id, name, version, priority, enabled, imported_at, file_path, entry_count
-           FROM old.packs WHERE id NOT IN ('core', 'en-vi');
+           FROM old.packs WHERE id NOT IN ('core', 'en-vi', 'zh-auto');
          INSERT INTO entries (simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id)
            SELECT simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id
-           FROM old.entries WHERE pack_id NOT IN ('core', 'en-vi');
+           FROM old.entries WHERE pack_id NOT IN ('core', 'en-vi', 'zh-auto');
          INSERT INTO senses (entry_id, gloss_vi, source, ord)
            SELECT e.id, s.gloss_vi, s.source, s.ord
            FROM old.senses s
-           JOIN old.entries be ON be.id = s.entry_id AND be.pack_id NOT IN ('core', 'en-vi')
+           JOIN old.entries be ON be.id = s.entry_id AND be.pack_id NOT IN ('core', 'en-vi', 'zh-auto')
            JOIN entries e ON e.pack_id = be.pack_id AND e.simplified = be.simplified
              AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');
          INSERT INTO examples (entry_id, zh, vi, source)
            SELECT e.id, x.zh, x.vi, x.source
            FROM old.examples x
-           JOIN old.entries be ON be.id = x.entry_id AND be.pack_id NOT IN ('core', 'en-vi')
+           JOIN old.entries be ON be.id = x.entry_id AND be.pack_id NOT IN ('core', 'en-vi', 'zh-auto')
            JOIN entries e ON e.pack_id = be.pack_id AND e.simplified = be.simplified
              AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');
          INSERT OR IGNORE INTO favorites (entry_id, saved_at)
@@ -277,7 +277,7 @@ fn replace_with_bundled(dest: &Path, bundled: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let user_packs: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM entries WHERE pack_id NOT IN ('core', 'en-vi')",
+            "SELECT COUNT(*) FROM entries WHERE pack_id NOT IN ('core', 'en-vi', 'zh-auto')",
             [],
             |r| r.get(0),
         )
@@ -326,6 +326,25 @@ pub fn open_db(app: &AppHandle) -> Result<Db, String> {
 fn is_cjk_char(c: char) -> bool {
     let u = c as u32;
     (0x3400..=0x9FFF).contains(&u) || (0xF900..=0xFAFF).contains(&u)
+}
+
+pub fn jieba_with_terms(db: &Db) -> &'static jieba_rs::Jieba {
+    static JIEBA: OnceLock<jieba_rs::Jieba> = OnceLock::new();
+    JIEBA.get_or_init(|| {
+        let mut jieba = jieba_rs::Jieba::new();
+        if let Ok(mut stmt) = db.conn.prepare(
+            "SELECT simplified FROM entries WHERE pack_id = 'zh-auto' AND length(simplified) >= 2",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                for word in rows.flatten() {
+                    if word.chars().count() >= 2 {
+                        jieba.add_word(&word, Some(300_000), None);
+                    }
+                }
+            }
+        }
+        jieba
+    })
 }
 
 fn is_hanzi_query(q: &str) -> bool {
@@ -407,7 +426,7 @@ WITH ranked AS (
   WHERE {where}
 )
 SELECT r.id, r.simplified, r.traditional, r.pinyin, r.hsk,
-       (SELECT GROUP_CONCAT(s.gloss_vi, ' · ') FROM senses s WHERE s.entry_id = r.id) AS gloss,
+       (SELECT GROUP_CONCAT(s.gloss_vi, ' · ' ORDER BY s.ord, s.id) FROM senses s WHERE s.entry_id = r.id) AS gloss,
        r.pack_id
 FROM ranked r
 WHERE r.rn = 1
@@ -508,8 +527,7 @@ impl Db {
     }
 
     fn search_hanzi_sentence(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
-        static JIEBA: OnceLock<jieba_rs::Jieba> = OnceLock::new();
-        let jieba = JIEBA.get_or_init(jieba_rs::Jieba::new);
+        let jieba = jieba_with_terms(self);
         let mut tokens: Vec<String> = Vec::new();
         for word in jieba.cut(q, false) {
             let token = trim_token(word);
@@ -670,7 +688,7 @@ impl Db {
               JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
             )
             SELECT r.id, r.simplified, r.traditional, r.pinyin, r.hsk,
-                   (SELECT GROUP_CONCAT(s.gloss_vi, ' · ') FROM senses s WHERE s.entry_id = r.id) AS gloss,
+                   (SELECT GROUP_CONCAT(s.gloss_vi, ' · ' ORDER BY s.ord, s.id) FROM senses s WHERE s.entry_id = r.id) AS gloss,
                    r.pack_id
             FROM ranked r WHERE r.rn = 1
             LIMIT ?1
@@ -1058,7 +1076,7 @@ impl Db {
             .conn
             .prepare(
                 "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk,
-                        GROUP_CONCAT(s.gloss_vi, ' · '), e.pack_id
+                        GROUP_CONCAT(s.gloss_vi, ' · ' ORDER BY s.ord, s.id), e.pack_id
                  FROM favorites f
                  JOIN entries e ON e.id = f.entry_id
                  JOIN senses s ON s.entry_id = e.id
@@ -1216,7 +1234,7 @@ impl Db {
                         IFNULL(e.pinyin_num,''), GROUP_CONCAT(s.gloss_vi, ' '), e.id
                  FROM entries e JOIN senses s ON s.entry_id = e.id
                  JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
-                 WHERE e.pack_id NOT IN ('core', 'en-vi')
+                 WHERE e.pack_id NOT IN ('core', 'en-vi', 'zh-auto')
                  GROUP BY e.id",
                 [],
             )
@@ -1268,7 +1286,7 @@ impl Db {
     pub fn list_review_queue(&self, due_only: bool) -> Result<Vec<SearchHit>, String> {
         let sql = if due_only {
             "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk,
-                    GROUP_CONCAT(s.gloss_vi, ' · '), e.pack_id
+                    GROUP_CONCAT(s.gloss_vi, ' · ' ORDER BY s.ord, s.id), e.pack_id
              FROM favorites f
              JOIN entries e ON e.id = f.entry_id
              JOIN senses s ON s.entry_id = e.id
@@ -1278,7 +1296,7 @@ impl Db {
              ORDER BY COALESCE(r.due_at, f.saved_at) ASC"
         } else {
             "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk,
-                    GROUP_CONCAT(s.gloss_vi, ' · '), e.pack_id
+                    GROUP_CONCAT(s.gloss_vi, ' · ' ORDER BY s.ord, s.id), e.pack_id
              FROM favorites f
              JOIN entries e ON e.id = f.entry_id
              JOIN senses s ON s.entry_id = e.id

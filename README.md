@@ -9,7 +9,8 @@ App desktop cho Windows 10/11. Mọi tra cứu, dịch và dữ liệu thêm đ�
 ## Tra được gì
 
 - **Từ Hán và pinyin** — giản thể lẫn phồn thể; gõ `nihao` hoặc `nǐ hǎo`. Lõi khoảng 121.000 mục Trung–Việt (CVDICT), có nhãn HSK và câu ví dụ.
-- **Thuật ngữ xưởng** — gói Anh–Việt đi kèm, ưu tiên từ tự động hoá: PLC, biến tần, cảm biến, khí nén, điện, mạng hiện trường, an toàn. Tra `PLC`, `sensor` hoặc nghĩa tiếng Việt đều được.
+- **Tự động hoá tiếng Trung** — gần 1.000 mục xưởng (HMI, PLC, biến tần, servo, khí nén, đo lường, an toàn). Chữ đã có trong lõi được gộp: nghĩa trên máy xếp trước, nghĩa cũ vẫn giữ. Tra `变频器`, `急停` hoặc `xi lanh khí`.
+- **Tiếng Anh** — hơn 113.000 mục Anh–Việt: từ điển Hồ Ngọc Đức gộp với thuật ngữ tự động hoá đã biên soạn. Tra `PLC`, `sensor` hoặc nghĩa tiếng Việt đều được.
 - **Một đoạn chữ** — dịch Trung↔Việt và Anh↔Việt bằng từ điển, tách từ để bấm từng chữ xem mục. Nếu máy đã có model neural thì có thêm bản dịch câu, vẫn offline.
 - **Chữ không nhớ cách đọc** — vẽ trên màn hình, hoặc chụp vùng chữ trên màn hình máy để nhận dạng rồi tra.
 - **Từ riêng của xưởng** — thêm bằng file trên USB. Không cài lại app, không cần mạng.
@@ -23,14 +24,15 @@ Kế hoạch kỹ thuật: [KE_HOACH.md](KE_HOACH.md).
 - Windows 10/11 x64
 - [Node.js](https://nodejs.org/) 20+
 - [Rust](https://rustup.rs/) (stable)
-- Python 3.10+ (chỉ khi build file từ điển)
+- Python 3.10+ và gói `zhconv` (chỉ khi build file từ điển: `pip install zhconv`)
 
 ## Lần đầu
 
 ```powershell
 # 1. Tải CVDICT + HSK (nếu chưa có trong data/raw)
 #    CVDICT.u8: https://github.com/ph0ngp/CVDICT
-# 2. Build SQLite lõi
+pip install zhconv
+# 2. Build SQLite lõi (tự tải từ điển Anh–Việt nếu chưa có file data/raw/anhviet109K.txt)
 python data/scripts/build_core.py
 
 npm install

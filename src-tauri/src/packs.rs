@@ -219,8 +219,8 @@ pub fn import_pack(db: &mut Db, path: &Path) -> Result<ImportReport, String> {
     if meta.name.trim().is_empty() {
         meta.name = meta.id.clone();
     }
-    if meta.id == "core" {
-        return Err("Không được ghi đè gói lõi. Đổi trường id trong pack.json.".into());
+    if meta.id == "core" || meta.id == "en-vi" || meta.id == "zh-auto" {
+        return Err("Không được ghi đè gói đi kèm ứng dụng. Đổi trường id trong pack.json.".into());
     }
 
     let tx = db.conn.transaction().map_err(|e| e.to_string())?;
@@ -342,8 +342,8 @@ pub fn set_enabled(db: &Db, id: &str, enabled: bool) -> Result<(), String> {
 }
 
 pub fn remove_pack(db: &Db, id: &str) -> Result<(), String> {
-    if id == "core" || id == "en-vi" {
-        return Err("Không thể gỡ gói lõi.".into());
+    if id == "core" || id == "en-vi" || id == "zh-auto" {
+        return Err("Không thể gỡ gói đi kèm ứng dụng.".into());
     }
     db.conn
         .execute("DELETE FROM examples WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![id])
@@ -591,7 +591,7 @@ fn json_template() -> Result<String, String> {
     let doc = serde_json::json!({
         "_huong_dan": {
             "cach_dung": "Đây là một gói hợp lệ. Sửa pack.id, pack.name và mảng entries, rồi dùng nút Thêm gói. Trường _huong_dan bị bỏ qua khi nhập.",
-            "pack.id": "Mã gói, không dấu cách. Không dùng core hoặc en-vi. Nhập lại cùng id sẽ thay toàn bộ từ của gói đó. id user-words là gói từ nhập tay trong app: nhập file với id này sẽ thay các từ đã gõ.",
+            "pack.id": "Mã gói, không dấu cách. Không dùng core, en-vi hoặc zh-auto. Nhập lại cùng id sẽ thay toàn bộ từ của gói đó. id user-words là gói từ nhập tay trong app: nhập file với id này sẽ thay các từ đã gõ.",
             "pack.name": "Tên hiển thị trong tab Gói dữ liệu.",
             "pack.version": "Số phiên bản, tuỳ ý.",
             "pack.priority": "Số càng lớn càng được ưu tiên khi một chữ có nhiều mục. Lõi là 0, Anh–Việt là 50, gói người dùng thường để 100.",
