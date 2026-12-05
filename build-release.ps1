@@ -43,6 +43,18 @@ function Invoke-Python([string]$Py, [string[]]$PyArgs) {
   if ($Py -eq "py") { & py -3 @PyArgs } else { & python @PyArgs }
 }
 
+function Ensure-Zhconv([string]$Py) {
+  if ($Py -eq "py") {
+    & py -3 -c "import zhconv" 2>$null | Out-Null
+  } else {
+    & python -c "import zhconv" 2>$null | Out-Null
+  }
+  if ($LASTEXITCODE -eq 0) { return }
+  Write-Host "      Cai goi zhconv..."
+  Invoke-Python $Py @("-m", "pip", "install", "zhconv")
+  if ($LASTEXITCODE -ne 0) { Fail "Khong cai duoc zhconv. Chay: pip install zhconv" }
+}
+
 function Get-ExpectedCoreVersion {
   $script = Join-Path $PSScriptRoot "data\scripts\build_core.py"
   $line = Select-String -Path $script -Pattern '^CORE_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -96,6 +108,7 @@ if ($needDict) {
   if (-not (Test-Path $enVi)) {
     Fail "Thieu data\scripts\en_vi_entries.py (du lieu Anh-Viet)."
   }
+  Ensure-Zhconv $py
   Invoke-Python $py @((Join-Path $PSScriptRoot "data\scripts\build_core.py"))
   if ($LASTEXITCODE -ne 0) { Fail "Build tu dien loi that bai." }
 }
