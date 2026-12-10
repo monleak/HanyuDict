@@ -437,6 +437,29 @@ function App() {
     return ask(message, { title: "HanyuDict", kind: "warning", okLabel, cancelLabel: "Hủy" });
   }
 
+  async function addPackToWordbook(pack: PackInfo) {
+    if (pack.entryCount <= 0) {
+      showStatus("Gói này chưa có từ.");
+      return;
+    }
+    const n = pack.entryCount.toLocaleString("vi-VN");
+    if (!(await confirmAction(`Thêm ${n} từ của gói «${pack.name}» vào sổ từ? Từ đã có sẵn sẽ được giữ.`, "Thêm"))) {
+      return;
+    }
+    try {
+      const report = await api.favoritePack(pack.id);
+      setFavorites(await api.favorites());
+      if (entry && entry.packId === pack.id) setEntry({ ...entry, favorite: true });
+      showStatus(
+        report.added === 0
+          ? "Mọi từ của gói này đã có trong sổ từ."
+          : `Đã thêm ${report.added.toLocaleString("vi-VN")} từ vào sổ từ.`,
+      );
+    } catch (e) {
+      showStatus(String(e));
+    }
+  }
+
   async function onFav() {
     if (!entry) return;
     const on = await api.toggleFavorite(entry.id);
@@ -677,8 +700,10 @@ function App() {
         {tab === "favorites" && (
           <Wordbook
             favorites={favorites}
+            packs={packs}
             script={script}
             onStatus={setStatus}
+            onAddPack={addPackToWordbook}
             onOpenEntry={(id) => {
               void focusEntry(id);
             }}
@@ -694,6 +719,7 @@ function App() {
             onExport={(id) => void onExport(id)}
             onToggle={(id, enabled) => void api.setPackEnabled(id, enabled).then(() => refreshLibrary())}
             onRemove={(pack) => void removePack(pack)}
+            onAddToWordbook={addPackToWordbook}
             onStatus={setStatus}
             onSaved={() => {
               void refreshLibrary();

@@ -94,6 +94,15 @@ export type ReviewStats = {
   due: number;
 };
 
+export type FavoritePackResult = {
+  added: number;
+  total: number;
+};
+
+export function isUserPack(id: string): boolean {
+  return id !== "core" && id !== "en-vi" && id !== "zh-auto";
+}
+
 export type ReviewDir = "zh-vi" | "vi-zh";
 
 export type ReviewGrade = 1 | 2 | 3;

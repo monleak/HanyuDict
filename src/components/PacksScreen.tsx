@@ -1,4 +1,6 @@
+import { useState } from "react";
 import type { PackInfo } from "../lib/types";
+import { isUserPack } from "../lib/types";
 import AddEntry from "./AddEntry";
 import Icon from "./Icon";
 
@@ -10,11 +12,33 @@ type Props = {
   onExport: (id: string) => void;
   onToggle: (id: string, enabled: boolean) => void;
   onRemove: (pack: PackInfo) => void;
+  onAddToWordbook: (pack: PackInfo) => Promise<void>;
   onStatus: (msg: string) => void;
   onSaved: () => void;
 };
 
-export default function PacksScreen({ packs, onImport, onScan, onTemplate, onExport, onToggle, onRemove, onStatus, onSaved }: Props) {
+export default function PacksScreen({
+  packs,
+  onImport,
+  onScan,
+  onTemplate,
+  onExport,
+  onToggle,
+  onRemove,
+  onAddToWordbook,
+  onStatus,
+  onSaved,
+}: Props) {
+  const [saving, setSaving] = useState<string | null>(null);
+
+  async function addToWordbook(pack: PackInfo) {
+    setSaving(pack.id);
+    try {
+      await onAddToWordbook(pack);
+    } finally {
+      setSaving(null);
+    }
+  }
   return (
     <section className="packs pad">
       <AddEntry onStatus={onStatus} onSaved={onSaved} />
@@ -77,7 +101,13 @@ export default function PacksScreen({ packs, onImport, onScan, onTemplate, onExp
                   <Icon name="upload" />
                   Xuất
                 </button>
-                {p.id !== "core" && p.id !== "en-vi" && p.id !== "zh-auto" && (
+                {isUserPack(p.id) && p.entryCount > 0 && (
+                  <button type="button" disabled={saving === p.id} onClick={() => void addToWordbook(p)}>
+                    <Icon name="bookmark" />
+                    {saving === p.id ? "Đang thêm…" : "Vào sổ từ"}
+                  </button>
+                )}
+                {isUserPack(p.id) && (
                   <button type="button" onClick={() => onRemove(p)}>
                     <Icon name="trash" />
                     Gỡ

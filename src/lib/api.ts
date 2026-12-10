@@ -10,6 +10,7 @@ import type {
   SearchHit,
   TranslateResult,
   ReviewStats,
+  FavoritePackResult,
 } from "./types";
 
 export const api = {
@@ -20,6 +21,7 @@ export const api = {
   clearHistory: () => invoke<void>("clear_history"),
   toggleFavorite: (id: number) => invoke<boolean>("toggle_favorite", { id }),
   favorites: () => invoke<SearchHit[]>("list_favorites"),
+  favoritePack: (id: string) => invoke<FavoritePackResult>("favorite_pack", { id }),
   clearFavorites: () => invoke<void>("clear_favorites"),
   reviewQueue: (dueOnly: boolean) => invoke<SearchHit[]>("list_review_queue", { dueOnly }),
   reviewStats: () => invoke<ReviewStats>("review_stats"),

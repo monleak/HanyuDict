@@ -140,6 +140,13 @@ pub struct ReviewStats {
     pub due: i64,
 }
 
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FavoritePackResult {
+    pub added: i64,
+    pub total: i64,
+}
+
 const GLOSS_OVERRIDE_DDL: &str = "CREATE TABLE IF NOT EXISTS gloss_overrides (
   simplified TEXT NOT NULL,
   pinyin_num TEXT NOT NULL DEFAULT '',
@@ -181,6 +188,25 @@ fn wal_is_huge(dest: &Path) -> bool {
     fs::metadata(sqlite_sidecar(dest, "-wal"))
         .map(|m| m.len() > 2_000_000)
         .unwrap_or(false)
+}
+
+/// Merge the WAL into the main database file and fsync it.
+/// Favorites live in the WAL until this runs. A power loss, or replacing the
+/// core file without this step, drops them.
+fn checkpoint_file(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|e| format!("Không ghi được sổ từ xuống đĩa: {e}"))?;
+    Ok(())
+}
+
+fn is_builtin_pack(id: &str) -> bool {
+    matches!(id, "core" | "en-vi" | "zh-auto")
 }
 
 fn peek_core_version(path: &Path) -> Option<String> {
@@ -281,12 +307,15 @@ fn restore_user_data(conn: &Connection, old: &Path) -> Result<(), String> {
 }
 
 fn replace_with_bundled(dest: &Path, bundled: &Path) -> Result<(), String> {
+    checkpoint_file(dest)?;
     let bak = dest.with_extension("sqlite.bak");
     if dest.exists() {
         fs::copy(dest, &bak).map_err(|e| format!("Không sao lưu DB cũ: {e}"))?;
     }
-    fs::copy(bundled, dest).map_err(|e| format!("Không copy được từ điển lõi: {e}"))?;
+    // Sidecars belong to the old file. Drop them before the new core lands,
+    // otherwise SQLite replays the old WAL onto the replacement and corrupts it.
     remove_sidecars(dest);
+    fs::copy(bundled, dest).map_err(|e| format!("Không copy được từ điển lõi: {e}"))?;
     let conn = Connection::open(dest).map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
@@ -309,6 +338,9 @@ fn replace_with_bundled(dest: &Path, bundled: &Path) -> Result<(), String> {
     if user_packs > 0 {
         let db = Db { conn };
         db.rebuild_user_fts()?;
+        db.end_durable();
+    } else {
+        let _ = conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE);");
     }
     let _ = fs::remove_file(&bak);
     Ok(())
@@ -327,9 +359,12 @@ pub fn open_db(app: &AppHandle) -> Result<Db, String> {
         fs::copy(&src, &dest).map_err(|e| format!("Không copy được từ điển lõi: {e}"))?;
         remove_sidecars(&dest);
     } else {
+        // Replay the WAL before any version check. A read-only peek that fails,
+        // or a core swap, used to delete the WAL and the saved words with it.
+        let merged = checkpoint_file(&dest).is_ok();
         let local_ver = peek_core_version(&dest);
         let stale = local_ver.as_deref() != Some(bundled_ver.as_str());
-        if stale || wal_is_huge(&dest) {
+        if merged && (stale || wal_is_huge(&dest)) {
             replace_with_bundled(&dest, &src)?;
         }
     }
@@ -590,6 +625,18 @@ fn map_hit(row: &rusqlite::Row) -> rusqlite::Result<SearchHit> {
 }
 
 impl Db {
+    /// Next user-data transaction is fsynced, so a power cut does not drop it.
+    pub fn begin_durable(&self) {
+        let _ = self.conn.execute_batch("PRAGMA synchronous = FULL;");
+    }
+
+    /// Fold the WAL into the main file, then return to the faster setting.
+    pub fn end_durable(&self) {
+        let _ = self.conn.execute_batch("PRAGMA synchronous = FULL;");
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL;");
+    }
+
     pub fn search(&self, query: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
         let mut hits = self.collect_hits(query, limit)?;
         self.overlay_hits(&mut hits)?;
@@ -932,6 +979,7 @@ impl Db {
         let cleaned = clean_glosses(glosses)?;
         let (simplified, pinyin_num) = self.entry_head(entry_id)?;
         let original = self.sense_texts(entry_id)?;
+        self.begin_durable();
         let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
         tx.execute(
             "DELETE FROM gloss_overrides WHERE simplified = ?1 AND pinyin_num = ?2",
@@ -949,17 +997,20 @@ impl Db {
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
+        self.end_durable();
         self.get_entry(entry_id)
     }
 
     pub fn clear_gloss_override(&self, entry_id: i64) -> Result<EntryDetail, String> {
         let (simplified, pinyin_num) = self.entry_head(entry_id)?;
+        self.begin_durable();
         self.conn
             .execute(
                 "DELETE FROM gloss_overrides WHERE simplified = ?1 AND pinyin_num = ?2",
                 params![simplified, pinyin_num],
             )
             .map_err(|e| e.to_string())?;
+        self.end_durable();
         self.get_entry(entry_id)
     }
 
@@ -1171,28 +1222,73 @@ impl Db {
     }
 
     pub fn toggle_favorite(&self, entry_id: i64) -> Result<bool, String> {
-        let exists: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM favorites WHERE entry_id = ?1",
-                params![entry_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if exists > 0 {
-            self.conn
-                .execute("DELETE FROM favorites WHERE entry_id = ?1", params![entry_id])
-                .map_err(|e| e.to_string())?;
-            Ok(false)
-        } else {
-            self.conn
-                .execute(
-                    "INSERT INTO favorites (entry_id, saved_at) VALUES (?1, datetime('now'))",
+        self.begin_durable();
+        let result = (|| {
+            let exists: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM favorites WHERE entry_id = ?1",
                     params![entry_id],
+                    |r| r.get(0),
                 )
                 .map_err(|e| e.to_string())?;
-            Ok(true)
+            if exists > 0 {
+                self.conn
+                    .execute("DELETE FROM favorites WHERE entry_id = ?1", params![entry_id])
+                    .map_err(|e| e.to_string())?;
+                Ok(false)
+            } else {
+                self.conn
+                    .execute(
+                        "INSERT INTO favorites (entry_id, saved_at) VALUES (?1, datetime('now'))",
+                        params![entry_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+        })();
+        self.end_durable();
+        result
+    }
+
+    pub fn favorite_pack(&self, pack_id: &str) -> Result<FavoritePackResult, String> {
+        if is_builtin_pack(pack_id) {
+            return Err("Chỉ thêm được gói bạn tự tạo hoặc nhập.".into());
         }
+        let exists: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM packs WHERE id = ?1", params![pack_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if exists == 0 {
+            return Err("Không thấy gói này.".into());
+        }
+        self.begin_durable();
+        let result = (|| {
+            let added = self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO favorites (entry_id, saved_at)
+                     SELECT id, datetime('now') FROM entries WHERE pack_id = ?1",
+                    params![pack_id],
+                )
+                .map_err(|e| e.to_string())?;
+            let total: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM favorites f
+                     JOIN entries e ON e.id = f.entry_id
+                     WHERE e.pack_id = ?1",
+                    params![pack_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(FavoritePackResult {
+                added: added as i64,
+                total,
+            })
+        })();
+        self.end_durable();
+        result
     }
 
     pub fn list_favorites(&self) -> Result<Vec<SearchHit>, String> {
@@ -1380,6 +1476,7 @@ impl Db {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        self.begin_durable();
         self.conn
             .execute(
                 "INSERT INTO settings(key, value) VALUES (?1, ?2)
@@ -1387,6 +1484,7 @@ impl Db {
                 params![key, value],
             )
             .map_err(|e| e.to_string())?;
+        self.end_durable();
         Ok(())
     }
 
@@ -1483,6 +1581,7 @@ impl Db {
         if exists == 0 {
             return Err("Từ này chưa nằm trong sổ từ.".into());
         }
+        self.begin_durable();
         let grade = grade.clamp(1, 3);
         let row = self
             .conn
@@ -1545,18 +1644,24 @@ impl Db {
                 params![entry_id, ease, interval, reps, lapses, due_at, last],
             )
             .map_err(|e| e.to_string())?;
+        self.end_durable();
         Ok(())
     }
 
     pub fn clear_favorites(&self) -> Result<(), String> {
-        self.conn
-            .execute(
-                "DELETE FROM reviews WHERE entry_id IN (SELECT entry_id FROM favorites)",
-                [],
-            )
-            .map_err(|e| e.to_string())?;
-        self.conn.execute("DELETE FROM favorites", []).map_err(|e| e.to_string())?;
-        Ok(())
+        self.begin_durable();
+        let result = (|| {
+            self.conn
+                .execute(
+                    "DELETE FROM reviews WHERE entry_id IN (SELECT entry_id FROM favorites)",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            self.conn.execute("DELETE FROM favorites", []).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        self.end_durable();
+        result
     }
 }
 
@@ -1762,5 +1867,94 @@ mod history_retention {
             .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 1);
+    }
+}
+
+#[cfg(test)]
+mod wordbook_persist {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn fresh() -> (PathBuf, Db) {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("hanyudict-fav-{stamp}.sqlite"));
+        let _ = fs::remove_file(&path);
+        remove_sidecars(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE packs (
+               id TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               version INTEGER NOT NULL DEFAULT 1,
+               priority INTEGER NOT NULL DEFAULT 0,
+               enabled INTEGER NOT NULL DEFAULT 1,
+               entry_count INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE entries (
+               id INTEGER PRIMARY KEY,
+               simplified TEXT NOT NULL,
+               pack_id TEXT NOT NULL
+             );
+             CREATE TABLE favorites (
+               entry_id INTEGER PRIMARY KEY,
+               saved_at TEXT NOT NULL
+             );
+             INSERT INTO packs (id, name) VALUES ('core', 'Lõi'), ('user-words', 'Từ tự thêm');
+             INSERT INTO entries (id, simplified, pack_id) VALUES
+               (1, '你好', 'user-words'),
+               (2, '词典', 'user-words'),
+               (3, '我', 'core');",
+        )
+        .unwrap();
+        (path, Db { conn })
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = fs::remove_file(path);
+        remove_sidecars(path);
+    }
+
+    #[test]
+    fn favorite_is_in_the_main_file_before_the_connection_closes() {
+        let (path, db) = fresh();
+        let mode: String = db
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        assert!(db.toggle_favorite(1).unwrap());
+        let wal_len = fs::metadata(sqlite_sidecar(&path, "-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(wal_len, 0, "sổ từ phải nằm trong file chính, không chỉ trong WAL");
+        drop(db);
+        remove_sidecars(&path);
+        let conn = Connection::open(&path).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        drop(conn);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn favorite_pack_adds_the_user_pack_once() {
+        let (path, db) = fresh();
+        let first = db.favorite_pack("user-words").unwrap();
+        assert_eq!(first.added, 2);
+        assert_eq!(first.total, 2);
+        let again = db.favorite_pack("user-words").unwrap();
+        assert_eq!(again.added, 0);
+        assert_eq!(again.total, 2);
+        assert!(db.favorite_pack("core").is_err());
+        let wal_len = fs::metadata(sqlite_sidecar(&path, "-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(wal_len, 0);
+        drop(db);
+        cleanup(&path);
     }
 }

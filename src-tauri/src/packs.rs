@@ -223,6 +223,7 @@ pub fn import_pack(db: &mut Db, path: &Path) -> Result<ImportReport, String> {
         return Err("Không được ghi đè gói đi kèm ứng dụng. Đổi trường id trong pack.json.".into());
     }
 
+    db.begin_durable();
     let tx = db.conn.transaction().map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM examples WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![meta.id])
         .map_err(|e| e.to_string())?;
@@ -318,6 +319,7 @@ pub fn import_pack(db: &mut Db, path: &Path) -> Result<ImportReport, String> {
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     db.rebuild_fts()?;
+    db.end_durable();
     errors.truncate(40);
     Ok(ImportReport {
         pack_id: meta.id,
@@ -332,19 +334,23 @@ pub fn set_enabled(db: &Db, id: &str, enabled: bool) -> Result<(), String> {
     if id == "core" && !enabled {
         return Err("Không thể tắt gói lõi.".into());
     }
+    db.begin_durable();
     db.conn
         .execute(
             "UPDATE packs SET enabled = ?1 WHERE id = ?2",
             params![enabled as i64, id],
         )
         .map_err(|e| e.to_string())?;
-    db.rebuild_fts()
+    let result = db.rebuild_fts();
+    db.end_durable();
+    result
 }
 
 pub fn remove_pack(db: &Db, id: &str) -> Result<(), String> {
     if id == "core" || id == "en-vi" || id == "zh-auto" {
         return Err("Không thể gỡ gói đi kèm ứng dụng.".into());
     }
+    db.begin_durable();
     db.conn
         .execute("DELETE FROM examples WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![id])
         .map_err(|e| e.to_string())?;
@@ -363,7 +369,9 @@ pub fn remove_pack(db: &Db, id: &str) -> Result<(), String> {
     db.conn
         .execute("DELETE FROM packs WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
-    db.rebuild_fts()
+    let result = db.rebuild_fts();
+    db.end_durable();
+    result
 }
 
 pub fn export_pack(db: &Db, id: &str, dest: &Path) -> Result<(), String> {
@@ -483,6 +491,7 @@ pub fn add_manual_entry(db: &mut Db, draft: NewEntry) -> Result<AddEntryResult, 
         })
         .collect();
 
+    db.begin_durable();
     let tx = db.conn.transaction().map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO packs (id, name, version, priority, enabled, imported_at, entry_count)
@@ -569,6 +578,7 @@ pub fn add_manual_entry(db: &mut Db, draft: NewEntry) -> Result<AddEntryResult, 
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    db.end_durable();
     Ok(AddEntryResult { id, updated })
 }
 

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use db::{Db, EntryDetail, HistoryItem, PackInfo, ReviewStats, SearchHit};
+use db::{Db, EntryDetail, FavoritePackResult, HistoryItem, PackInfo, ReviewStats, SearchHit};
 use packs::ImportReport;
 use translate::TranslateResult;
 
@@ -90,6 +90,11 @@ async fn toggle_favorite(state: State<'_, AppState>, id: i64) -> Result<bool, St
 #[tauri::command]
 async fn list_favorites(state: State<'_, AppState>) -> Result<Vec<SearchHit>, String> {
     block_db(&state, |db| db.list_favorites()).await
+}
+
+#[tauri::command]
+async fn favorite_pack(state: State<'_, AppState>, id: String) -> Result<FavoritePackResult, String> {
+    block_db(&state, move |db| db.favorite_pack(&id)).await
 }
 
 #[tauri::command]
@@ -350,6 +355,7 @@ pub fn run() {
                 main.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { .. } = event {
                         capture::shutdown(&handle);
+                        flush_user_db(&handle);
                     }
                 });
             }
@@ -363,6 +369,7 @@ pub fn run() {
             clear_history,
             toggle_favorite,
             list_favorites,
+            favorite_pack,
             list_review_queue,
             review_stats,
             grade_review,
@@ -398,6 +405,19 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
                 capture::shutdown(app);
+                flush_user_db(app);
             }
         });
+}
+
+fn flush_user_db(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Ok(guard) = state.db.lock() else {
+        return;
+    };
+    if let Some(db) = guard.as_ref() {
+        db.end_durable();
+    }
 }

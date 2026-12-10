@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { prepareReview, REVIEW_MODES } from "../lib/review";
-import type { ReviewDir, ReviewMode, ReviewStats, SearchHit } from "../lib/types";
-import { isLatinHead } from "../lib/types";
+import type { PackInfo, ReviewDir, ReviewMode, ReviewStats, SearchHit } from "../lib/types";
+import { isLatinHead, isUserPack } from "../lib/types";
 import FlashCards from "./FlashCards";
 import MatchReview from "./MatchReview";
 import PinyinReview from "./PinyinReview";
@@ -13,13 +13,19 @@ import Icon from "./Icon";
 
 type Props = {
   favorites: SearchHit[];
+  packs: PackInfo[];
   script: "hans" | "hant";
   onOpenEntry: (id: number) => void;
   onStatus: (msg: string) => void;
+  onAddPack: (pack: PackInfo) => Promise<void>;
 };
 
-export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: Props) {
+export default function Wordbook({ favorites, packs, script, onOpenEntry, onStatus, onAddPack }: Props) {
   const [stats, setStats] = useState<ReviewStats>({ total: favorites.length, due: favorites.length });
+  const [packId, setPackId] = useState("");
+  const [adding, setAdding] = useState(false);
+  const userPacks = packs.filter((p) => isUserPack(p.id) && p.entryCount > 0);
+  const selectedId = userPacks.some((p) => p.id === packId) ? packId : (userPacks[0]?.id ?? "");
   const [dueOnly, setDueOnly] = useState(true);
   const [dir, setDir] = useState<ReviewDir>("zh-vi");
   const [mode, setMode] = useState<ReviewMode>("flash");
@@ -36,6 +42,17 @@ export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: P
   useEffect(() => {
     void refreshStats();
   }, [favorites]);
+
+  async function addPack() {
+    const pack = userPacks.find((p) => p.id === selectedId);
+    if (!pack) return;
+    setAdding(true);
+    try {
+      await onAddPack(pack);
+    } finally {
+      setAdding(false);
+    }
+  }
 
   async function start() {
     try {
@@ -118,6 +135,29 @@ export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: P
             Nghĩa <Icon name="arrowRight" /> Từ
           </button>
         </div>
+        {userPacks.length > 0 && (
+          <label className="wordbook-pack">
+            <span>Thêm cả gói</span>
+            <select
+              value={selectedId}
+              aria-label="Gói đưa vào sổ từ"
+              disabled={adding}
+              onChange={(e) => setPackId(e.target.value)}
+            >
+              {userPacks.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.entryCount})
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {userPacks.length > 0 && (
+          <button type="button" disabled={adding || !selectedId} onClick={() => void addPack()}>
+            <Icon name="bookmark" />
+            {adding ? "Đang thêm…" : "Vào sổ từ"}
+          </button>
+        )}
         <button type="button" className="primary" disabled={favorites.length === 0} onClick={() => void start()}>
           <Icon name="play" />
           Ôn tập
@@ -125,7 +165,12 @@ export default function Wordbook({ favorites, script, onOpenEntry, onStatus }: P
       </header>
       <div className="list">
         {favorites.length === 0 && (
-          <p className="muted pad">Chưa lưu từ nào. Khi tra từ, bấm «Lưu vào sổ từ» rồi ôn tại đây.</p>
+          <p className="muted pad">
+            Chưa lưu từ nào. Khi tra từ, bấm «Lưu vào sổ từ».
+            {userPacks.length > 0
+              ? " Hoặc chọn gói phía trên rồi bấm «Vào sổ từ»."
+              : " Gói bạn tự thêm có nút «Vào sổ từ» trong Gói dữ liệu."}
+          </p>
         )}
         {favorites.map((h) => (
           <button key={h.id} className={isLatinHead(h.simplified) ? "hit latin" : "hit"} type="button" onClick={() => onOpenEntry(h.id)}>

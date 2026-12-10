@@ -71,7 +71,7 @@ export default function AddEntry({ onStatus, onSaved }: Props) {
       <h2>Thêm một từ</h2>
       <p className="muted">
         Lưu vào gói <b>Từ tự thêm</b> (user-words), tra được ngay và xuất được như gói khác. Cùng chữ và cùng
-        pinyin trong gói này thì nghĩa và ví dụ được cập nhật.
+        pinyin trong gói này thì nghĩa và ví dụ được cập nhật. Khi đủ từ, bấm «Vào sổ từ» để đưa cả gói vào sổ từ.
       </p>
       <label>
         Chữ giản thể

@@ -393,6 +393,7 @@ button.primary:hover,
 .grade.good:hover { background: var(--seal-dark); color: #fff; }
 button.primary:disabled,
 .toolbar button:disabled,
+.row-actions button:disabled,
 .gloss-actions button:disabled,
 .detail-actions button:disabled,
 .grade:disabled,
@@ -904,6 +905,26 @@ html.cap-html #root,
   flex-wrap: wrap;
   width: 100%;
   max-width: 100%;
+}
+.wordbook-pack {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.wordbook-pack select {
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ink);
+  max-width: 240px;
+}
+.wordbook-pack select:focus {
+  outline: none;
+  border-color: var(--seal);
+  box-shadow: 0 0 0 3px rgba(239, 35, 60, 0.18);
 }
 
 .flash-check {
