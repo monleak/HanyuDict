@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AppInfo,
   EntryDetail,
@@ -8,14 +8,17 @@ import type {
   NewEntryInput,
   PackInfo,
   SearchHit,
-  TranslateResult,
   ReviewStats,
   FavoritePackResult,
 } from "./types";
 
 export const api = {
   dbReady: () => invoke<boolean>("db_ready"),
-  search: (query: string) => invoke<SearchHit[]>("search_entries", { query }),
+  search: (query: string, onHit: (hit: SearchHit) => void) => {
+    const channel = new Channel<SearchHit>();
+    channel.onmessage = onHit;
+    return invoke<void>("search_entries", { query, onHit: channel });
+  },
   getEntry: (id: number) => invoke<EntryDetail>("get_entry", { id }),
   history: () => invoke<HistoryItem[]>("list_history"),
   clearHistory: () => invoke<void>("clear_history"),
@@ -38,8 +41,6 @@ export const api = {
   clearGloss: (id: number) => invoke<EntryDetail>("clear_gloss_override", { id }),
   savePackTemplate: (path: string, kind: "json" | "csv") =>
     invoke<void>("save_pack_template", { path, kind }),
-  translate: (text: string, direction: string) =>
-    invoke<TranslateResult>("translate_text", { text, direction }),
   convert: (text: string, to: string) => invoke<string>("convert_script", { text, to }),
   dataDir: () => invoke<string>("data_dir"),
   appInfo: () => invoke<AppInfo>("app_info"),

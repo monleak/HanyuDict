@@ -1,6 +1,6 @@
 export const DEFAULT_CAPTURE_SHORTCUT = "Ctrl+Shift+S";
 
-const RESERVED = new Set(["Ctrl+K", "Ctrl+H", "Ctrl+L", "Ctrl+I"]);
+const RESERVED = new Set(["Ctrl+K", "Ctrl+H", "Ctrl+I"]);
 
 export function isReservedShortcut(accelerator: string): boolean {
   return RESERVED.has(accelerator);

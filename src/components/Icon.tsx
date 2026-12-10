@@ -2,7 +2,6 @@ import type { ReactNode } from "react";
 
 export type IconName =
   | "search"
-  | "swap"
   | "book"
   | "package"
   | "sliders"
@@ -64,15 +63,6 @@ function glyph(name: IconName): ReactNode {
         <>
           <circle cx="11" cy="11" r="7" />
           <path d="m20 20-3.5-3.5" />
-        </>
-      );
-    case "swap":
-      return (
-        <>
-          <path d="M8 3 4 7l4 4" />
-          <path d="M4 7h16" />
-          <path d="m16 21 4-4-4-4" />
-          <path d="M20 17H4" />
         </>
       );
     case "book":

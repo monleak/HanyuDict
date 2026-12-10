@@ -65,6 +65,68 @@ function sharedHsk(readings: ReadingHit[]): number | null {
   return levels.length === 1 ? levels[0] : null;
 }
 
+function headOf(group: HitGroup, script: "hans" | "hant"): string {
+  return script === "hant" ? group.traditional || group.simplified : group.simplified;
+}
+
+function SearchHits({
+  groups,
+  script,
+  entryId,
+  onOpenEntry,
+}: {
+  groups: HitGroup[];
+  script: "hans" | "hant";
+  entryId?: number;
+  onOpenEntry: (id: number) => void;
+}) {
+  return (
+    <>
+      {groups.map((group) => {
+        const head = headOf(group, script);
+        const latin = isLatinHead(group.simplified);
+        const selected = group.readings.some((reading) => reading.id === entryId);
+        const hsk = sharedHsk(group.readings);
+        const single = group.readings.length === 1 ? group.readings[0] : null;
+        if (!single) {
+          return (
+            <div key={group.key} className={`hit multi${selected ? " on" : ""}`}>
+              <b>{head}</b>
+              <span className="reads">
+                {group.readings.map((reading) => (
+                  <button
+                    key={reading.id}
+                    type="button"
+                    className={`read${reading.id === entryId ? " on" : ""}`}
+                    onClick={() => void onOpenEntry(reading.id)}
+                  >
+                    <i>{reading.pinyin}</i>
+                    <span>{reading.gloss}</span>
+                  </button>
+                ))}
+              </span>
+              {hsk ? <em>HSK {hsk}</em> : null}
+            </div>
+          );
+        }
+        return (
+          <button
+            key={group.key}
+            className={`hit${latin ? " latin" : ""}${selected ? " on" : ""}`}
+            type="button"
+            onClick={() => void onOpenEntry(single.id)}
+          >
+            <b>{head}</b>
+            <i>{single.pinyin}</i>
+            {hsk ? <em>HSK {hsk}</em> : single.packId === "en-vi" ? <em>EN–VI</em> : single.packId === "zh-auto" ? <em>TĐH</em> : null}
+            <span>{single.gloss}</span>
+          </button>
+        );
+      })}
+    </>
+  );
+}
+
 type Props = {
   query: string;
   hits: SearchHit[];
@@ -110,13 +172,6 @@ export default function SearchScreen({
   const openGroup = entry ? groups.find((group) => group.readings.some((reading) => reading.id === entry.id)) : undefined;
   const multiReadings = openGroup && openGroup.readings.length > 1 ? openGroup.readings : null;
   const openHsk = multiReadings ? sharedHsk(multiReadings) : null;
-  const qTrim = query.trim();
-  const hanziCount = [...qTrim].filter((c) => /[\u3400-\u9FFF\uF900-\uFAFF]/.test(c)).length;
-  const sentenceBreak =
-    hanziCount >= 2 &&
-    hits.length > 0 &&
-    !hits.some((h) => h.simplified === qTrim || h.traditional === qTrim) &&
-    hits.every((h) => [...h.simplified].length < hanziCount);
   const hero = entry ? (script === "hant" ? entry.traditional || entry.simplified : entry.simplified) : "";
 
   return (
@@ -177,7 +232,15 @@ export default function SearchScreen({
           {hits.length === 0 && !query && (
             <div className="empty">
               <p>Tra từ Hán, pinyin (nihao / nǐ hǎo), tiếng Anh (PLC, sensor) hoặc nghĩa Việt.</p>
-              <h3>Lịch sử</h3>
+              <div className="history-head">
+                <h3>Lịch sử</h3>
+                {history.length > 0 && (
+                  <button type="button" className="ghost" onClick={onClearHistory}>
+                    <Icon name="trash" />
+                    Xóa lịch sử
+                  </button>
+                )}
+              </div>
               {history.length === 0 && <p className="muted">Chưa có lịch sử.</p>}
               {history.map((h) => (
                 <button
@@ -190,56 +253,11 @@ export default function SearchScreen({
                   <span>{h.gloss || ""}</span>
                 </button>
               ))}
-              {history.length > 0 && (
-                <button type="button" className="ghost" onClick={onClearHistory}>
-                  <Icon name="trash" />
-                  Xóa lịch sử
-                </button>
-              )}
             </div>
           )}
-          {sentenceBreak && <p className="muted pad">Các từ trong câu</p>}
-          {groups.map((group) => {
-            const head = script === "hant" ? group.traditional || group.simplified : group.simplified;
-            const latin = isLatinHead(group.simplified);
-            const selected = group.readings.some((reading) => reading.id === entry?.id);
-            const hsk = sharedHsk(group.readings);
-            const single = group.readings.length === 1 ? group.readings[0] : null;
-            if (!single) {
-              return (
-                <div key={group.key} className={`hit multi${selected ? " on" : ""}`}>
-                  <b>{head}</b>
-                  <span className="reads">
-                    {group.readings.map((reading) => (
-                      <button
-                        key={reading.id}
-                        type="button"
-                        className={`read${reading.id === entry?.id ? " on" : ""}`}
-                        onClick={() => void onOpenEntry(reading.id)}
-                      >
-                        <i>{reading.pinyin}</i>
-                        <span>{reading.gloss}</span>
-                      </button>
-                    ))}
-                  </span>
-                  {hsk ? <em>HSK {hsk}</em> : null}
-                </div>
-              );
-            }
-            return (
-              <button
-                key={group.key}
-                className={`hit${latin ? " latin" : ""}${selected ? " on" : ""}`}
-                type="button"
-                onClick={() => void onOpenEntry(single.id)}
-              >
-                <b>{head}</b>
-                <i>{single.pinyin}</i>
-                {hsk ? <em>HSK {hsk}</em> : single.packId === "en-vi" ? <em>EN–VI</em> : single.packId === "zh-auto" ? <em>TĐH</em> : null}
-                <span>{single.gloss}</span>
-              </button>
-            );
-          })}
+          {groups.length > 0 && (
+            <SearchHits groups={groups} script={script} entryId={entry?.id} onOpenEntry={onOpenEntry} />
+          )}
         </section>
         <section className="detail">
           {!entry && <p className="muted">Chọn một mục từ để xem nghĩa.</p>}

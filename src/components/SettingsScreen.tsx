@@ -6,7 +6,6 @@ type Props = {
   script: "hans" | "hant";
   info: AppInfo | null;
   appVersion: string;
-  hasNeural: boolean;
   recordingShortcut: boolean;
   captureShortcut: string;
   onScript: (value: string) => void;
@@ -21,7 +20,6 @@ export default function SettingsScreen({
   script,
   info,
   appVersion,
-  hasNeural,
   recordingShortcut,
   captureShortcut,
   onScript,
@@ -63,12 +61,6 @@ export default function SettingsScreen({
         / sổ từ / nghĩa đã sửa.
       </p>
       <p className="muted">Thư mục dữ liệu: {info?.dataDir}</p>
-      <p>
-        Neural:{" "}
-        {hasNeural
-          ? "đã có model offline (pivot qua tiếng Anh)."
-          : "chưa có model — chạy data/scripts/download_mt_models.ps1"}
-      </p>
       <div className="toolbar">
         <button type="button" onClick={() => void api.openDataDir()}>
           <Icon name="folder" />

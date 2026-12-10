@@ -15,7 +15,7 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 const MAX_MONITORS: usize = 8;
-const RESERVED: &[&str] = &["Ctrl+K", "Ctrl+H", "Ctrl+L", "Ctrl+I"];
+const RESERVED: &[&str] = &["Ctrl+K", "Ctrl+H", "Ctrl+I"];
 /// Set while we intentionally close overlay windows, so Alt+F4 can still cancel
 /// without the close handler blocking a real rebuild.
 static ALLOW_CLOSE: AtomicBool = AtomicBool::new(false);

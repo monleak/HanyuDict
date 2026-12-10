@@ -112,8 +112,8 @@ fn parse_json_entries(raw: &str) -> Result<(PackMeta, Vec<PackEntry>), String> {
                 entries,
             ));
         }
-        let meta: PackMeta = serde_json::from_value(v.get("pack").cloned().unwrap_or(v.clone()))
-            .unwrap_or_default();
+        let meta: PackMeta =
+            serde_json::from_value(v.get("pack").cloned().unwrap_or(v.clone())).unwrap_or_default();
         let entries = if let Some(arr) = v.get("entries") {
             serde_json::from_value(arr.clone()).map_err(|e| format!("entries: {e}"))?
         } else {
@@ -129,14 +129,18 @@ fn parse_json_entries(raw: &str) -> Result<(PackMeta, Vec<PackEntry>), String> {
 
 fn parse_csv(raw: &[u8]) -> Result<(PackMeta, Vec<PackEntry>), String> {
     let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
-    let mut rdr = csv::ReaderBuilder::new()
-        .flexible(true)
-        .from_reader(raw);
+    let mut rdr = csv::ReaderBuilder::new().flexible(true).from_reader(raw);
     let mut entries = Vec::new();
     for rec in rdr.deserialize::<std::collections::HashMap<String, String>>() {
         let row = rec.map_err(|e| e.to_string())?;
-        let get = |k: &str| row.get(k).cloned().or_else(|| row.get(&k.to_lowercase()).cloned());
-        let simplified = get("simplified").or_else(|| get("simp")).unwrap_or_default();
+        let get = |k: &str| {
+            row.get(k)
+                .cloned()
+                .or_else(|| row.get(&k.to_lowercase()).cloned())
+        };
+        let simplified = get("simplified")
+            .or_else(|| get("simp"))
+            .unwrap_or_default();
         if simplified.trim().is_empty() {
             continue;
         }
@@ -225,10 +229,16 @@ pub fn import_pack(db: &mut Db, path: &Path) -> Result<ImportReport, String> {
 
     db.begin_durable();
     let tx = db.conn.transaction().map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM examples WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![meta.id])
-        .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM senses WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![meta.id])
-        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM examples WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)",
+        params![meta.id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM senses WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)",
+        params![meta.id],
+    )
+    .map_err(|e| e.to_string())?;
     tx.execute("DELETE FROM entries WHERE pack_id = ?1", params![meta.id])
         .map_err(|e| e.to_string())?;
     tx.execute(
@@ -352,16 +362,28 @@ pub fn remove_pack(db: &Db, id: &str) -> Result<(), String> {
     }
     db.begin_durable();
     db.conn
-        .execute("DELETE FROM examples WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![id])
+        .execute(
+            "DELETE FROM examples WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)",
+            params![id],
+        )
         .map_err(|e| e.to_string())?;
     db.conn
-        .execute("DELETE FROM senses WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![id])
+        .execute(
+            "DELETE FROM senses WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)",
+            params![id],
+        )
         .map_err(|e| e.to_string())?;
     db.conn
-        .execute("DELETE FROM favorites WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![id])
+        .execute(
+            "DELETE FROM favorites WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)",
+            params![id],
+        )
         .map_err(|e| e.to_string())?;
     db.conn
-        .execute("DELETE FROM reviews WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)", params![id])
+        .execute(
+            "DELETE FROM reviews WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)",
+            params![id],
+        )
         .map_err(|e| e.to_string())?;
     db.conn
         .execute("DELETE FROM entries WHERE pack_id = ?1", params![id])
@@ -391,7 +413,9 @@ pub fn export_pack(db: &Db, id: &str, dest: &Path) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     let entry_rows: Vec<(i64, String, Option<String>, Option<String>, Option<i64>)> = stmt
-        .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .query_map(params![id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
@@ -442,8 +466,11 @@ pub fn export_pack(db: &Db, id: &str, dest: &Path) -> Result<(), String> {
         },
         "entries": entries
     });
-    fs::write(dest, serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    fs::write(
+        dest,
+        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -475,8 +502,16 @@ pub fn add_manual_entry(db: &mut Db, draft: NewEntry) -> Result<AddEntryResult, 
     let traditional = blank_to_none(draft.traditional);
     let pinyin = blank_to_none(draft.pinyin).unwrap_or_default();
     let pinyin_n = pinyin_norm(&pinyin);
-    let pinyin_opt = if pinyin.is_empty() { None } else { Some(pinyin) };
-    let pinyin_n_opt = if pinyin_n.is_empty() { None } else { Some(pinyin_n.clone()) };
+    let pinyin_opt = if pinyin.is_empty() {
+        None
+    } else {
+        Some(pinyin)
+    };
+    let pinyin_n_opt = if pinyin_n.is_empty() {
+        None
+    } else {
+        Some(pinyin_n.clone())
+    };
     let examples: Vec<(Option<String>, Option<String>)> = draft
         .examples
         .iter()
@@ -517,7 +552,14 @@ pub fn add_manual_entry(db: &mut Db, draft: NewEntry) -> Result<AddEntryResult, 
             "UPDATE entries
              SET traditional = ?1, pinyin = ?2, pinyin_num = ?3, pinyin_norm = ?4, hsk = ?5
              WHERE id = ?6",
-            params![traditional, &pinyin_opt, &pinyin_opt, &pinyin_n_opt, hsk, eid],
+            params![
+                traditional,
+                &pinyin_opt,
+                &pinyin_opt,
+                &pinyin_n_opt,
+                hsk,
+                eid
+            ],
         )
         .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM senses WHERE entry_id = ?1", params![eid])
@@ -765,12 +807,20 @@ mod tests {
 
         let count: i64 = db
             .conn
-            .query_row("SELECT COUNT(*) FROM entries WHERE pack_id = 'user-words'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE pack_id = 'user-words'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(count, 1);
         let gloss: String = db
             .conn
-            .query_row("SELECT gloss_vi FROM senses WHERE entry_id = ?1", [first.id], |r| r.get(0))
+            .query_row(
+                "SELECT gloss_vi FROM senses WHERE entry_id = ?1",
+                [first.id],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(gloss, "tiếng Trung");
         let hit: i64 = db
@@ -797,7 +847,10 @@ mod tests {
 
     #[test]
     fn templates_import_as_valid_packs() {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
         let dir = std::env::temp_dir().join(format!("hydict-tpl-{stamp}"));
         fs::create_dir_all(&dir).unwrap();
         let json_path = dir.join("mau.json");

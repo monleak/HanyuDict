@@ -5,21 +5,19 @@ import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { readImage } from "@tauri-apps/plugin-clipboard-manager";
 import { api } from "./lib/api";
 import { blobFromRgba, hasHanzi, preloadOcr, recognizeHanzi } from "./lib/ocr";
-import { neuralAvailable, neuralTranslate } from "./lib/neural";
 import {
   DEFAULT_CAPTURE_SHORTCUT,
   eventToAccelerator,
   isModifierCode,
   isReservedShortcut,
 } from "./lib/shortcut";
-import type { AppInfo, EntryDetail, HistoryItem, PackInfo, SearchHit, Tab, TranslateDir, TranslateSegment } from "./lib/types";
+import type { AppInfo, EntryDetail, HistoryItem, PackInfo, SearchHit, Tab } from "./lib/types";
 import Icon from "./components/Icon";
 import InkPad from "./components/InkPad";
 import PacksScreen from "./components/PacksScreen";
 import SearchScreen from "./components/SearchScreen";
 import SettingsScreen from "./components/SettingsScreen";
 import TitleBar from "./components/TitleBar";
-import TranslateScreen from "./components/TranslateScreen";
 import Wordbook from "./components/Wordbook";
 import "./index.css";
 
@@ -36,18 +34,9 @@ function App() {
   const [shotPreview, setShotPreview] = useState<string | null>(null);
   const [captureShortcut, setCaptureShortcut] = useState(DEFAULT_CAPTURE_SHORTCUT);
   const [recordingShortcut, setRecordingShortcut] = useState(false);
-  const [src, setSrc] = useState("");
-  const [dst, setDst] = useState("");
-  const [neuralText, setNeuralText] = useState("");
-  const [neuralCut, setNeuralCut] = useState(false);
-  const [segments, setSegments] = useState<TranslateSegment[]>([]);
-  const [dir, setDir] = useState<TranslateDir>("zh-vi");
-  const [note, setNote] = useState("");
   const [script, setScript] = useState<"hans" | "hant">("hans");
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [appVersion, setAppVersion] = useState("");
-  const [hasNeural, setHasNeural] = useState(false);
-  const [neuralBusy, setNeuralBusy] = useState(false);
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -56,7 +45,6 @@ function App() {
   const pendingCaret = useRef<number | null>(null);
   const timer = useRef<number | null>(null);
   const searchGen = useRef(0);
-  const translateGen = useRef(0);
   queryRef.current = query;
   const scriptRef = useRef(script);
   scriptRef.current = script;
@@ -95,7 +83,6 @@ function App() {
       setBootError(null);
       await loadSide();
       preloadOcr();
-      void neuralAvailable().then(setHasNeural);
     }
 
     void (async () => {
@@ -164,10 +151,6 @@ function App() {
         e.preventDefault();
         setInk((v) => !v);
       }
-      if (e.ctrlKey && e.key.toLowerCase() === "l") {
-        e.preventDefault();
-        setTab("translate");
-      }
       if (e.ctrlKey && e.key.toLowerCase() === "i") {
         e.preventDefault();
         setTab("packs");
@@ -229,10 +212,8 @@ function App() {
       }
       const { next, caret } = spliceQuery(text);
       stageQuery(next, caret);
-      const gen = ++searchGen.current;
-      const found = await api.search(next);
-      if (gen !== searchGen.current) return;
-      setHits(found);
+      const found = await runSearch(next);
+      if (!found) return;
       showStatus(`Nhận được: ${text}`, preview);
       const exact = found.filter((h) => h.simplified === next || h.traditional === next);
       if (exact.length === 1) await openEntry(exact[0].id);
@@ -375,20 +356,35 @@ function App() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [recordingShortcut, captureShortcut]);
 
-  async function runSearch(q: string) {
-    if (!q.trim()) {
+  async function runSearch(q: string): Promise<SearchHit[] | null> {
+    const trimmed = q.trim();
+    if (!trimmed) {
       setHits([]);
-      return;
+      return [];
     }
     const gen = ++searchGen.current;
+    const acc: SearchHit[] = [];
+    let frame = 0;
+    const paint = () => {
+      frame = 0;
+      if (gen !== searchGen.current) return;
+      setHits(acc.slice());
+    };
     try {
-      const hits = await api.search(q.trim());
-      if (gen !== searchGen.current) return;
-      setHits(hits);
+      await api.search(trimmed, (hit) => {
+        if (gen !== searchGen.current) return;
+        acc.push(hit);
+        if (!frame) frame = requestAnimationFrame(paint);
+      });
     } catch (e) {
-      if (gen !== searchGen.current) return;
+      if (gen !== searchGen.current) return null;
       showStatus(String(e));
+      return null;
     }
+    if (gen !== searchGen.current) return null;
+    if (frame) cancelAnimationFrame(frame);
+    setHits(acc.slice());
+    return acc;
   }
 
   function onQuery(q: string) {
@@ -421,16 +417,6 @@ function App() {
   async function refreshLibrary() {
     setPacks(await api.packs());
     setInfo(await api.appInfo());
-  }
-
-  function clearTranslation() {
-    translateGen.current += 1;
-    setDst("");
-    setNote("");
-    setSegments([]);
-    setNeuralText("");
-    setNeuralCut(false);
-    setNeuralBusy(false);
   }
 
   async function confirmAction(message: string, okLabel: string) {
@@ -536,36 +522,6 @@ function App() {
     }
   }
 
-  function chooseDirection(next: TranslateDir) {
-    setDir(next);
-    clearTranslation();
-  }
-
-  async function doTranslate() {
-    const gen = ++translateGen.current;
-    try {
-      const r = await api.translate(src, dir);
-      if (gen !== translateGen.current) return;
-      setDst(r.text);
-      setNote(r.note);
-      setSegments(r.segments || []);
-      setNeuralText("");
-      setNeuralCut(false);
-      if (hasNeural && src.trim()) {
-        setNeuralBusy(true);
-        const n = await neuralTranslate(src, dir);
-        if (gen !== translateGen.current) return;
-        setNeuralText(n?.text || "");
-        setNeuralCut(Boolean(n?.truncated && n.text));
-        setNeuralBusy(false);
-      }
-    } catch (e) {
-      if (gen !== translateGen.current) return;
-      showStatus(String(e));
-      setNeuralBusy(false);
-    }
-  }
-
   async function savePref(key: string, value: string) {
     await api.setSetting(key, value);
     if (key === "script" && (value === "hans" || value === "hant")) setScript(value);
@@ -601,7 +557,6 @@ function App() {
     () =>
       [
         ["search", "Tra từ", "search"],
-        ["translate", "Dịch", "swap"],
         ["favorites", "Sổ từ", "book"],
         ["packs", "Gói dữ liệu", "package"],
         ["settings", "Cài đặt", "sliders"],
@@ -612,13 +567,11 @@ function App() {
   const screen =
     tab === "search"
       ? "Tra từ"
-      : tab === "translate"
-        ? "Dịch"
-        : tab === "favorites"
-          ? "Sổ từ"
-          : tab === "packs"
-            ? "Gói dữ liệu"
-            : "Cài đặt";
+      : tab === "favorites"
+        ? "Sổ từ"
+        : tab === "packs"
+          ? "Gói dữ liệu"
+          : "Cài đặt";
 
   return (
     <div className="app-frame">
@@ -679,24 +632,6 @@ function App() {
           />
         )}
 
-        {tab === "translate" && (
-          <TranslateScreen
-            dir={dir}
-            src={src}
-            dst={dst}
-            note={note}
-            segments={segments}
-            hasNeural={hasNeural}
-            neuralBusy={neuralBusy}
-            neuralText={neuralText}
-            neuralCut={neuralCut}
-            onSrc={setSrc}
-            onDirection={chooseDirection}
-            onTranslate={() => void doTranslate()}
-            onOpenEntry={(id) => void focusEntry(id)}
-          />
-        )}
-
         {tab === "favorites" && (
           <Wordbook
             favorites={favorites}
@@ -732,7 +667,6 @@ function App() {
             script={script}
             info={info}
             appVersion={appVersion}
-            hasNeural={hasNeural}
             recordingShortcut={recordingShortcut}
             captureShortcut={captureShortcut}
             onScript={(value) => void savePref("script", value)}

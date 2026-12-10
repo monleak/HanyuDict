@@ -6,11 +6,11 @@ mod translate;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use db::{Db, EntryDetail, FavoritePackResult, HistoryItem, PackInfo, ReviewStats, SearchHit};
 use packs::ImportReport;
-use translate::TranslateResult;
 
 pub struct AppState {
     db: Arc<Mutex<Option<Db>>>,
@@ -58,8 +58,14 @@ async fn db_ready(state: State<'_, AppState>) -> Result<bool, String> {
 async fn search_entries(
     state: State<'_, AppState>,
     query: String,
-) -> Result<Vec<SearchHit>, String> {
-    block_db(&state, move |db| db.search(&query, 50)).await
+    on_hit: Channel<SearchHit>,
+) -> Result<(), String> {
+    block_db(&state, move |db| {
+        db.drive_search(&query, 80, &mut |hit| {
+            let _ = on_hit.send(hit);
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -93,7 +99,10 @@ async fn list_favorites(state: State<'_, AppState>) -> Result<Vec<SearchHit>, St
 }
 
 #[tauri::command]
-async fn favorite_pack(state: State<'_, AppState>, id: String) -> Result<FavoritePackResult, String> {
+async fn favorite_pack(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<FavoritePackResult, String> {
     block_db(&state, move |db| db.favorite_pack(&id)).await
 }
 
@@ -148,7 +157,10 @@ async fn remove_pack(state: State<'_, AppState>, id: String) -> Result<(), Strin
 
 #[tauri::command]
 async fn export_pack(state: State<'_, AppState>, id: String, path: String) -> Result<(), String> {
-    block_db(&state, move |db| packs::export_pack(db, &id, std::path::Path::new(&path))).await
+    block_db(&state, move |db| {
+        packs::export_pack(db, &id, std::path::Path::new(&path))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -176,15 +188,6 @@ async fn clear_gloss_override(state: State<'_, AppState>, id: i64) -> Result<Ent
 #[tauri::command]
 fn save_pack_template(path: String, kind: String) -> Result<(), String> {
     packs::write_template(std::path::Path::new(&path), &kind)
-}
-
-#[tauri::command]
-async fn translate_text(
-    state: State<'_, AppState>,
-    text: String,
-    direction: String,
-) -> Result<TranslateResult, String> {
-    block_db(&state, move |db| Ok(translate::translate(db, &text, &direction))).await
 }
 
 #[tauri::command]
@@ -382,7 +385,6 @@ pub fn run() {
             set_gloss_override,
             clear_gloss_override,
             save_pack_template,
-            translate_text,
             convert_script,
             data_dir,
             app_info,

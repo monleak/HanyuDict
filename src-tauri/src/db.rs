@@ -21,6 +21,9 @@ pub struct SearchHit {
     pub hsk: Option<i64>,
     pub gloss: String,
     pub pack_id: String,
+    /// Which sentence segmentation this hit belongs to. Empty for a normal lookup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut: Option<i32>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -94,10 +97,10 @@ fn resource_core(app: &AppHandle) -> Result<PathBuf, String> {
         candidates.push(dir.join("resources/core.sqlite"));
         candidates.push(dir.join("core.sqlite"));
     }
-    if let Ok(p) = app
-        .path()
-        .resolve("resources/core.sqlite", tauri::path::BaseDirectory::Resource)
-    {
+    if let Ok(p) = app.path().resolve(
+        "resources/core.sqlite",
+        tauri::path::BaseDirectory::Resource,
+    ) {
         candidates.push(p);
     }
     if let Ok(p) = app
@@ -172,7 +175,8 @@ fn ensure_aux_tables(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_entries_simp_nocase ON entries(simplified COLLATE NOCASE);",
     )
     .map_err(|e| e.to_string())?;
-    conn.execute_batch(GLOSS_OVERRIDE_DDL).map_err(|e| e.to_string())
+    conn.execute_batch(GLOSS_OVERRIDE_DDL)
+        .map_err(|e| e.to_string())
 }
 
 fn sqlite_sidecar(dest: &Path, suffix: &str) -> PathBuf {
@@ -213,7 +217,8 @@ fn peek_core_version(path: &Path) -> Option<String> {
     if wal_is_huge(path) {
         return None;
     }
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let conn =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(400));
     meta_get(&conn, "core_version")
 }
@@ -402,7 +407,14 @@ fn pack_fingerprint(db: &Db) -> String {
              JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
              WHERE e.pack_id NOT IN ('core', 'en-vi')",
             [],
-            |r| Ok(format!("{}:{}:{}", r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            |r| {
+                Ok(format!(
+                    "{}:{}:{}",
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?
+                ))
+            },
         )
         .unwrap_or_else(|_| "0".into())
 }
@@ -430,7 +442,10 @@ fn build_segmenter(db: &Db) -> jieba_rs::Jieba {
 pub fn cut_hanzi(db: &Db, text: &str) -> Vec<String> {
     let fingerprint = pack_fingerprint(db);
     let mut guard = SEGMENTER.lock().unwrap_or_else(|err| err.into_inner());
-    let stale = guard.as_ref().map(|seg| seg.fingerprint != fingerprint).unwrap_or(true);
+    let stale = guard
+        .as_ref()
+        .map(|seg| seg.fingerprint != fingerprint)
+        .unwrap_or(true);
     if stale {
         *guard = Some(Segmenter {
             jieba: build_segmenter(db),
@@ -447,77 +462,452 @@ pub fn cut_hanzi(db: &Db, text: &str) -> Vec<String> {
         .collect()
 }
 
+const MAX_CUTS: usize = 16;
+const FULL_ENUM_CHARS: usize = 8;
+const BEAM: usize = 8;
+const MAX_WORD_CHARS: usize = 20;
+
+struct Lexicon {
+    words: HashSet<String>,
+    fingerprint: String,
+}
+
+static LEXICON: Mutex<Option<Lexicon>> = Mutex::new(None);
+
+fn lexicon_fingerprint(db: &Db) -> String {
+    db.conn
+        .query_row(
+            "SELECT COUNT(*), IFNULL(MAX(e.id), 0), IFNULL(SUM(LENGTH(e.simplified)), 0)
+             FROM entries e
+             JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+             WHERE e.pack_id != 'en-vi'",
+            [],
+            |r| {
+                Ok(format!(
+                    "{}:{}:{}",
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?
+                ))
+            },
+        )
+        .unwrap_or_else(|_| "0".into())
+}
+
+fn load_lexicon(db: &Db) -> HashSet<String> {
+    let mut words = HashSet::new();
+    let Ok(mut stmt) = db.conn.prepare(
+        "SELECT e.simplified, e.traditional FROM entries e
+         JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+         WHERE e.pack_id != 'en-vi'",
+    ) else {
+        return words;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    }) else {
+        return words;
+    };
+    for row in rows.flatten() {
+        if row.0.chars().any(is_cjk_char) {
+            words.insert(row.0);
+        }
+        if let Some(trad) = row.1 {
+            if trad.chars().any(is_cjk_char) {
+                words.insert(trad);
+            }
+        }
+    }
+    words
+}
+
+fn with_lexicon<T>(db: &Db, f: impl FnOnce(&HashSet<String>) -> T) -> T {
+    let fingerprint = lexicon_fingerprint(db);
+    let mut guard = LEXICON.lock().unwrap_or_else(|err| err.into_inner());
+    let stale = guard
+        .as_ref()
+        .map(|lex| lex.fingerprint != fingerprint)
+        .unwrap_or(true);
+    if stale {
+        *guard = Some(Lexicon {
+            words: load_lexicon(db),
+            fingerprint,
+        });
+    }
+    f(&guard.as_ref().expect("lexicon").words)
+}
+
+enum Piece {
+    Fixed(String),
+    Hanzi(String),
+}
+
+fn push_piece(out: &mut Vec<Piece>, hanzi: bool, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    if hanzi {
+        out.push(Piece::Hanzi(text));
+        return;
+    }
+    let token = trim_token(&text).to_string();
+    if token.chars().any(|c| c.is_alphanumeric()) {
+        out.push(Piece::Fixed(token));
+    }
+}
+
+fn split_pieces(q: &str) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut hanzi: Option<bool> = None;
+    for ch in q.chars() {
+        let next = if is_cjk_char(ch) {
+            Some(true)
+        } else if ch.is_alphanumeric() {
+            Some(false)
+        } else {
+            None
+        };
+        if next != hanzi {
+            if let Some(mode) = hanzi {
+                push_piece(&mut out, mode, std::mem::take(&mut buf));
+            }
+            buf.clear();
+            hanzi = next;
+        }
+        if next.is_some() {
+            buf.push(ch);
+        }
+    }
+    if let Some(mode) = hanzi {
+        push_piece(&mut out, mode, buf);
+    }
+    out
+}
+
+#[cfg(test)]
+fn is_refinement(finer: &[String], coarser: &[String]) -> bool {
+    let mut index = 0;
+    for word in coarser {
+        let target = word.chars().count();
+        let mut got = 0;
+        let mut acc = String::new();
+        while got < target {
+            let Some(part) = finer.get(index) else {
+                return false;
+            };
+            acc.push_str(part);
+            got += part.chars().count();
+            index += 1;
+        }
+        if got != target || acc != *word {
+            return false;
+        }
+    }
+    index == finer.len()
+}
+
+fn remember_words(tokens: &[String], covered: &mut HashSet<String>) {
+    for token in tokens {
+        if token.chars().count() >= 2 {
+            covered.insert(token.clone());
+        }
+    }
+}
+
+fn prune_paths(paths: &mut Vec<(i64, Vec<String>)>) {
+    paths.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+    let mut seen = HashSet::new();
+    paths.retain(|path| seen.insert(path.1.join("\u{1}")));
+    if paths.len() <= BEAM {
+        return;
+    }
+    let mut kept = Vec::new();
+    let mut covered = HashSet::new();
+    for path in paths.iter() {
+        if kept.len() >= BEAM {
+            break;
+        }
+        remember_words(&path.1, &mut covered);
+        kept.push(path.clone());
+    }
+    for path in paths.iter() {
+        if kept.len() >= BEAM * 2 {
+            break;
+        }
+        if kept.iter().any(|item| item.1 == path.1) {
+            continue;
+        }
+        let novel = path
+            .1
+            .iter()
+            .any(|token| token.chars().count() >= 2 && !covered.contains(token));
+        if !novel {
+            continue;
+        }
+        remember_words(&path.1, &mut covered);
+        kept.push(path.clone());
+    }
+    *paths = kept;
+}
+
+fn word_score(len: usize, known: bool) -> i64 {
+    if len <= 1 {
+        if known {
+            1
+        } else {
+            0
+        }
+    } else {
+        (len as i64) * (len as i64) * 10
+    }
+}
+
+fn span_paths(text: &str, lex: &HashSet<String>) -> Vec<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return vec![];
+    }
+    let mut dp: Vec<Vec<(i64, Vec<String>)>> = vec![Vec::new(); n + 1];
+    dp[0].push((0, Vec::new()));
+    for i in 0..n {
+        prune_paths(&mut dp[i]);
+        if dp[i].is_empty() {
+            continue;
+        }
+        let mut ends = vec![i + 1];
+        let mut acc = String::new();
+        let max_len = MAX_WORD_CHARS.min(n - i);
+        for len in 1..=max_len {
+            acc.push(chars[i + len - 1]);
+            if len >= 2 && lex.contains(&acc) {
+                ends.push(i + len);
+            }
+        }
+        let sources = dp[i].clone();
+        for end in ends {
+            let word: String = chars[i..end].iter().collect();
+            let add = word_score(end - i, lex.contains(&word));
+            for (score, tokens) in &sources {
+                let mut next = tokens.clone();
+                next.push(word.clone());
+                dp[end].push((*score + add, next));
+            }
+        }
+    }
+    prune_paths(&mut dp[n]);
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    for (_, tokens) in &dp[n] {
+        if paths.iter().any(|kept| kept == tokens) {
+            continue;
+        }
+        paths.push(tokens.clone());
+        if paths.len() >= MAX_CUTS {
+            break;
+        }
+    }
+    if paths.is_empty() {
+        paths.push(chars.into_iter().map(|ch| ch.to_string()).collect());
+    }
+    paths
+}
+
+fn score_path(tokens: &[String], lex: &HashSet<String>) -> i64 {
+    tokens.iter().map(|token| word_score(token.chars().count(), lex.contains(token))).sum()
+}
+
+fn enum_covers(
+    index: usize,
+    chars: &[char],
+    lex: &HashSet<String>,
+    current: &mut Vec<String>,
+    out: &mut Vec<Vec<String>>,
+) {
+    if out.len() >= 64 {
+        return;
+    }
+    if index == chars.len() {
+        out.push(current.clone());
+        return;
+    }
+    let mut options = Vec::new();
+    let mut acc = String::new();
+    let max_len = MAX_WORD_CHARS.min(chars.len() - index);
+    for len in 1..=max_len {
+        acc.push(chars[index + len - 1]);
+        if len == 1 || lex.contains(&acc) {
+            options.push((len, acc.clone()));
+        }
+    }
+    options.sort_by(|a, b| b.0.cmp(&a.0));
+    for (len, word) in options {
+        current.push(word);
+        enum_covers(index + len, chars, lex, current, out);
+        current.pop();
+        if out.len() >= 64 {
+            return;
+        }
+    }
+}
+
+fn covers(text: &str, lex: &HashSet<String>) -> Vec<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        return vec![];
+    }
+    if n == 1 {
+        return vec![vec![text.to_string()]];
+    }
+    if n > FULL_ENUM_CHARS {
+        return span_paths(text, lex);
+    }
+    let mut found = Vec::new();
+    enum_covers(0, &chars, lex, &mut Vec::new(), &mut found);
+    let singles: Vec<String> = chars.iter().copied().map(|ch| ch.to_string()).collect();
+    if !found.iter().any(|path| path == &singles) {
+        found.push(singles.clone());
+    }
+    found.sort_by(|a, b| {
+        score_path(b, lex)
+            .cmp(&score_path(a, lex))
+            .then_with(|| a.len().cmp(&b.len()))
+    });
+    found.dedup();
+    if found.len() <= MAX_CUTS {
+        return found;
+    }
+    let mut kept: Vec<Vec<String>> = found.into_iter().filter(|path| path != &singles).take(MAX_CUTS - 1).collect();
+    kept.push(singles);
+    kept
+}
+
+fn combine_cuts(parts: &[Vec<Vec<String>>]) -> Vec<Vec<String>> {
+    if parts.is_empty() {
+        return vec![];
+    }
+    let mut out = vec![parts
+        .iter()
+        .flat_map(|alts| alts[0].clone())
+        .collect::<Vec<_>>()];
+    for (index, alts) in parts.iter().enumerate() {
+        for alt in alts.iter().skip(1) {
+            let mut row = Vec::new();
+            for (other, part) in parts.iter().enumerate() {
+                if other == index {
+                    row.extend(alt.clone());
+                } else {
+                    row.extend(part[0].clone());
+                }
+            }
+            if out.iter().any(|existing| existing == &row) {
+                continue;
+            }
+            out.push(row);
+            if out.len() >= MAX_CUTS {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn lattice_cuts(db: &Db, q: &str) -> Vec<Vec<String>> {
+    with_lexicon(db, |lex| {
+        let pieces = split_pieces(q);
+        if pieces.is_empty() {
+            return vec![];
+        }
+        let parts: Vec<Vec<Vec<String>>> = pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Fixed(token) => vec![vec![token.clone()]],
+                Piece::Hanzi(token) => covers(token, lex),
+            })
+            .collect();
+        combine_cuts(&parts)
+    })
+}
+
+fn greedy_tokens(db: &Db, q: &str) -> Vec<String> {
+    with_lexicon(db, |lex| {
+        let mut out = Vec::new();
+        for piece in split_pieces(q) {
+            match piece {
+                Piece::Fixed(token) => out.push(token),
+                Piece::Hanzi(token) => {
+                    let chars: Vec<char> = token.chars().collect();
+                    let mut i = 0;
+                    while i < chars.len() {
+                        let max_len = MAX_WORD_CHARS.min(chars.len() - i);
+                        let mut taken = 1;
+                        let mut acc = String::new();
+                        for len in 1..=max_len {
+                            acc.push(chars[i + len - 1]);
+                            if len > 1 && lex.contains(&acc) {
+                                taken = len;
+                            }
+                        }
+                        out.push(chars[i..i + taken].iter().collect());
+                        i += taken;
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn dictionary_tokens(db: &Db, token: &str) -> Vec<String> {
+    let paths = with_lexicon(db, |lex| covers(token, lex));
+    if let Some(best) = paths.first() {
+        if best.iter().any(|word| word.chars().count() >= 2) {
+            return best.clone();
+        }
+    }
+    token
+        .chars()
+        .filter(|ch| is_cjk_char(*ch))
+        .map(|ch| ch.to_string())
+        .collect()
+}
+
 fn is_hanzi_query(q: &str) -> bool {
     q.chars().any(is_cjk_char)
-}
-
-fn first_clause(gloss: &str) -> &str {
-    gloss
-        .split(['；', ';', ',', '，', '/', '|'])
-        .next()
-        .unwrap_or(gloss)
-        .trim()
-}
-
-fn starts_phrase(gloss: &str, phrase: &str) -> bool {
-    let Some(rest) = gloss.strip_prefix(phrase) else {
-        return false;
-    };
-    match rest.chars().next() {
-        None => true,
-        Some(c) => !c.is_alphanumeric(),
-    }
-}
-
-fn gloss_rank(gloss: &str, phrase: &str, exact_only: bool) -> Option<(i32, usize)> {
-    let gloss = gloss.trim().to_lowercase();
-    let phrase = phrase.trim().to_lowercase();
-    if phrase.is_empty() {
-        return None;
-    }
-    let rank = if gloss == phrase {
-        0
-    } else if first_clause(&gloss) == phrase {
-        1
-    } else if starts_phrase(&gloss, &phrase) {
-        2
-    } else if !exact_only && gloss.contains(&phrase) {
-        3
-    } else {
-        return None;
-    };
-    Some((rank, gloss.chars().count()))
-}
-
-fn consider_vi_hit(
-    best: &mut Option<(i32, usize, SearchHit)>,
-    hit: SearchHit,
-    want_latin: bool,
-    phrase: &str,
-    exact_only: bool,
-) {
-    if is_hanzi_query(&hit.simplified) == want_latin {
-        return;
-    }
-    let Some((rank, len)) = gloss_rank(&hit.gloss, phrase, exact_only) else {
-        return;
-    };
-    let replace = match best {
-        None => true,
-        Some((best_rank, best_len, _)) => rank < *best_rank || (rank == *best_rank && len < *best_len),
-    };
-    if replace {
-        *best = Some((rank, len, hit));
-    }
 }
 
 fn is_cjk_punct(c: char) -> bool {
     matches!(
         c,
-        '，' | '。' | '！' | '？' | '、' | '；' | '：'
-            | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』'
-            | '（' | '）' | '《' | '》' | '【' | '】'
-            | '…' | '—' | '–' | '～' | '·' | '．' | '‧' | '　'
+        '，' | '。'
+            | '！'
+            | '？'
+            | '、'
+            | '；'
+            | '：'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '（'
+            | '）'
+            | '《'
+            | '》'
+            | '【'
+            | '】'
+            | '…'
+            | '—'
+            | '–'
+            | '～'
+            | '·'
+            | '．'
+            | '‧'
+            | '　'
     )
 }
 
@@ -530,13 +920,18 @@ fn looks_like_pinyin(q: &str) -> bool {
     !t.is_empty()
         && !is_hanzi_query(t)
         && !looks_like_english(t)
-        && t.chars()
-            .all(|c| c.is_ascii_alphabetic() || c.is_ascii_digit() || c.is_whitespace() || "āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüv'".contains(c))
+        && t.chars().all(|c| {
+            c.is_ascii_alphabetic()
+                || c.is_ascii_digit()
+                || c.is_whitespace()
+                || "āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜüv'".contains(c)
+        })
 }
 
 fn looks_like_english(q: &str) -> bool {
     let t = q.trim();
-    t.chars().any(|c| matches!(c, '-' | '/' | '+' | '&' | '%' | '.' | ','))
+    t.chars()
+        .any(|c| matches!(c, '-' | '/' | '+' | '&' | '%' | '.' | ','))
         || t.split_whitespace().nth(1).is_some()
         || (t.chars().any(|c| c.is_ascii_digit()) && t.chars().any(|c| c.is_ascii_alphabetic()))
 }
@@ -555,7 +950,39 @@ fn pinyin_norm(q: &str) -> String {
 }
 
 fn like_escape(q: &str) -> String {
-    q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    q.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn whole_phrase(q: &str) -> String {
+    q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn whole_word_like(q: &str) -> String {
+    format!("% {} %", like_escape(&whole_phrase(q)))
+}
+
+fn folded_gloss(column: &str) -> String {
+    let mut expr = column.to_string();
+    for sep in [
+        ",", ";", "/", "|", ".", ":", "!", "?", "(", ")", "[", "]", "\"", "'", "，", "；", "、", "。", "…",
+    ] {
+        let sql_sep = sep.replace('\'', "''");
+        expr = format!("REPLACE({expr}, '{sql_sep}', ' ')");
+    }
+    for _ in 0..3 {
+        expr = format!("REPLACE({expr}, '  ', ' ')");
+    }
+    format!("(' ' || LOWER({expr}) || ' ')")
+}
+
+fn fts_whole_words(q: &str) -> String {
+    whole_phrase(q)
+        .split_whitespace()
+        .map(|word| format!("\"{}\"", word.replace('"', " ")))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn merge_hits(limit: i64, batches: impl IntoIterator<Item = Vec<SearchHit>>) -> Vec<SearchHit> {
@@ -621,6 +1048,7 @@ fn map_hit(row: &rusqlite::Row) -> rusqlite::Result<SearchHit> {
         hsk: row.get(4)?,
         gloss: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
         pack_id: row.get(6)?,
+        cut: None,
     })
 }
 
@@ -638,9 +1066,100 @@ impl Db {
     }
 
     pub fn search(&self, query: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
+        let mut hits = Vec::new();
+        self.drive_search(query, limit, &mut |hit| hits.push(hit))?;
+        Ok(hits)
+    }
+
+    /// Sends each hit as soon as that batch is known. A pasted sentence emits
+    /// the first segmentation before the other dictionary splits are resolved.
+    pub fn drive_search(
+        &self,
+        query: &str,
+        limit: i64,
+        emit: &mut dyn FnMut(SearchHit),
+    ) -> Result<(), String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(());
+        }
+        let limit = limit.clamp(1, 80);
+        if is_hanzi_query(q) {
+            let quick = greedy_tokens(self, q);
+            if quick.iter().filter(|token| is_hanzi_query(token)).count() >= 2 {
+                return self.drive_sentence(q, limit, &quick, emit);
+            }
+        }
         let mut hits = self.collect_hits(query, limit)?;
         self.overlay_hits(&mut hits)?;
-        Ok(hits)
+        for hit in hits {
+            emit(hit);
+        }
+        Ok(())
+    }
+
+    fn drive_sentence(
+        &self,
+        q: &str,
+        limit: i64,
+        quick: &[String],
+        emit: &mut dyn FnMut(SearchHit),
+    ) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        let mut first = self.lookup_tokens(quick, limit)?;
+        for hit in &mut first {
+            hit.cut = Some(0);
+        }
+        self.emit_hits(first, &mut seen, emit, 160)?;
+
+        let mut seen_tokens: HashSet<String> = quick.iter().cloned().collect();
+        for (index, cut) in self.segment_cuts(q)?.into_iter().enumerate() {
+            let extra: Vec<String> = cut
+                .into_iter()
+                .filter(|token| seen_tokens.insert(token.clone()))
+                .collect();
+            if extra.is_empty() {
+                continue;
+            }
+            let mut hits = self.lookup_tokens(&extra, limit)?;
+            for hit in &mut hits {
+                hit.cut = Some(index.max(1) as i32);
+            }
+            self.emit_hits(hits, &mut seen, emit, 160)?;
+        }
+
+        let n = q.chars().count();
+        let prefixes: Vec<SearchHit> = self
+            .search_hanzi(q, limit)?
+            .into_iter()
+            .filter(|hit| {
+                hit.simplified.chars().count() > n && hit.simplified.starts_with(q)
+                    || hit.traditional.as_ref().is_some_and(|trad| {
+                        trad.chars().count() > n && trad.starts_with(q)
+                    })
+            })
+            .collect();
+        self.emit_hits(prefixes, &mut seen, emit, 160)?;
+        Ok(())
+    }
+
+    fn emit_hits(
+        &self,
+        mut hits: Vec<SearchHit>,
+        seen: &mut HashSet<i64>,
+        emit: &mut dyn FnMut(SearchHit),
+        cap: usize,
+    ) -> Result<(), String> {
+        self.overlay_hits(&mut hits)?;
+        for hit in hits {
+            if seen.len() >= cap {
+                break;
+            }
+            if seen.insert(hit.id) {
+                emit(hit);
+            }
+        }
+        Ok(())
     }
 
     fn collect_hits(&self, query: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
@@ -651,6 +1170,28 @@ impl Db {
         let limit = limit.clamp(1, 80);
         if is_hanzi_query(q) {
             let hits = self.search_hanzi(q, limit)?;
+            if q.chars().all(is_cjk_char) && q.chars().count() >= 2 {
+                let segmented = self.search_hanzi_sentence(q, limit)?;
+                let alternatives = segmented.iter().filter_map(|hit| hit.cut).max().unwrap_or(0) > 0;
+                if alternatives {
+                    let n = q.chars().count();
+                    let mut out: Vec<SearchHit> = hits
+                        .into_iter()
+                        .filter(|hit| {
+                            hit.simplified.chars().count() > n && hit.simplified.starts_with(q)
+                                || hit.traditional.as_ref().is_some_and(|trad| {
+                                    trad.chars().count() > n && trad.starts_with(q)
+                                })
+                        })
+                        .collect();
+                    out.extend(segmented);
+                    return Ok(out);
+                }
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+                return Ok(segmented);
+            }
             if !hits.is_empty() {
                 return Ok(hits);
             }
@@ -679,7 +1220,9 @@ impl Db {
         } else {
             vec![]
         };
-        let gloss = if !is_ascii_query(q) || (latin.is_empty() && pinyin.is_empty() && q.chars().count() >= 3) {
+        let gloss = if !is_ascii_query(q)
+            || (latin.is_empty() && pinyin.is_empty() && q.chars().count() >= 3)
+        {
             self.search_gloss(q, limit)?
         } else {
             vec![]
@@ -687,36 +1230,57 @@ impl Db {
         Ok(merge_hits(limit, [latin, pinyin, gloss]))
     }
 
-    fn exact_word_hits(&self, word: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
-        let sql = LOOKUP_SQL
-            .replace("{where}", "(e.simplified = ?2 OR e.traditional = ?2)")
-            .replace("{order}", "CASE WHEN simplified = ?2 THEN 0 ELSE 1 END, id");
-        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![limit, word], map_hit)
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    fn search_hanzi_sentence(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
+        let cuts = self.segment_cuts(q)?;
+        if cuts.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut out = Vec::new();
+        for (index, tokens) in cuts.iter().enumerate() {
+            let mut hits = self.lookup_tokens(tokens, limit)?;
+            for hit in &mut hits {
+                hit.cut = Some(index as i32);
+            }
+            out.extend(hits);
+            if out.len() >= 160 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
-    fn search_hanzi_sentence(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
-        let mut tokens: Vec<String> = Vec::new();
-        for word in cut_hanzi(self, q) {
+    fn segment_cuts(&self, q: &str) -> Result<Vec<Vec<String>>, String> {
+        let mut cuts: Vec<Vec<String>> = lattice_cuts(self, q)
+            .into_iter()
+            .filter(|cut| !cut.is_empty())
+            .take(MAX_CUTS)
+            .collect();
+        let primary = self.jieba_tokens(q)?;
+        if !primary.is_empty() && !cuts.iter().any(|kept| kept == &primary) {
+            cuts.insert(0, primary);
+            cuts.truncate(MAX_CUTS);
+        }
+        Ok(cuts)
+    }
+
+    fn jieba_tokens(&self, q: &str) -> Result<Vec<String>, String> {
+        let cut = cut_hanzi(self, q);
+        let known: Vec<bool> = with_lexicon(self, |lex| {
+            cut.iter().map(|word| lex.contains(trim_token(word))).collect()
+        });
+        let mut tokens = Vec::new();
+        for (word, known) in cut.into_iter().zip(known) {
             let token = trim_token(&word);
             if token.is_empty() {
                 continue;
             }
             if token.chars().any(is_cjk_char) {
-                let known = self.exact_word_hits(token, 1)?;
-                if known.is_empty() {
-                    let chars: Vec<String> = token
-                        .chars()
-                        .filter(|c| is_cjk_char(*c))
-                        .map(|c| c.to_string())
-                        .collect();
-                    if chars.is_empty() {
+                if !known && token.chars().filter(|ch| is_cjk_char(*ch)).count() > 1 {
+                    let parts = dictionary_tokens(self, token);
+                    if parts.is_empty() {
                         tokens.push(token.to_string());
                     } else {
-                        tokens.extend(chars);
+                        tokens.extend(parts);
                     }
                 } else {
                     tokens.push(token.to_string());
@@ -725,22 +1289,88 @@ impl Db {
                 tokens.push(token.to_string());
             }
         }
+        Ok(tokens)
+    }
+
+    fn lookup_hanzi_batch(&self, tokens: &[String]) -> Result<Vec<(usize, SearchHit)>, String> {
         if tokens.is_empty() {
             return Ok(vec![]);
         }
-        self.lookup_tokens(&tokens, limit)
+        self.conn
+            .execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS lookup_tok (ord INTEGER PRIMARY KEY, word TEXT NOT NULL);
+                 DELETE FROM lookup_tok;",
+            )
+            .map_err(|e| e.to_string())?;
+        {
+            let mut insert = self
+                .conn
+                .prepare("INSERT INTO lookup_tok (ord, word) VALUES (?1, ?2)")
+                .map_err(|e| e.to_string())?;
+            for (i, token) in tokens.iter().enumerate() {
+                insert
+                    .execute(params![i as i64, token])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let sql = r#"
+WITH ranked AS (
+  SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, e.pack_id, t.ord,
+         ROW_NUMBER() OVER (
+           PARTITION BY t.ord, e.simplified, IFNULL(e.pinyin_num, '')
+           ORDER BY p.priority DESC, e.id
+         ) AS rn,
+         ROW_NUMBER() OVER (
+           PARTITION BY t.ord
+           ORDER BY CASE WHEN e.simplified = t.word THEN 0 ELSE 1 END, p.priority DESC, e.id
+         ) AS pick
+  FROM lookup_tok t
+  JOIN entries e ON e.simplified = t.word OR e.traditional = t.word
+  JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
+)
+SELECT r.id, r.simplified, r.traditional, r.pinyin, r.hsk,
+       (SELECT GROUP_CONCAT(s.gloss_vi, ' · ' ORDER BY s.ord, s.id) FROM senses s WHERE s.entry_id = r.id) AS gloss,
+       r.pack_id, r.ord
+FROM ranked r
+WHERE r.rn = 1 AND r.pick <= 6
+ORDER BY r.ord, r.pick
+"#;
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let hit = map_hit(row)?;
+                let ord: i64 = row.get(7)?;
+                Ok((ord as usize, hit))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     fn lookup_tokens(&self, tokens: &[String], limit: i64) -> Result<Vec<SearchHit>, String> {
+        let mut grouped: Vec<Vec<SearchHit>> = (0..tokens.len()).map(|_| Vec::new()).collect();
+        let mut hanzi_at = Vec::new();
+        let mut hanzi = Vec::new();
+        for (i, token) in tokens.iter().enumerate() {
+            if is_hanzi_query(token) {
+                hanzi_at.push(i);
+                hanzi.push(token.clone());
+            } else {
+                grouped[i] = self.search_non_hanzi(token, 6)?;
+            }
+        }
+        for (ord, hit) in self.lookup_hanzi_batch(&hanzi)? {
+            let Some(&idx) = hanzi_at.get(ord) else {
+                continue;
+            };
+            if grouped[idx].len() < 6 {
+                grouped[idx].push(hit);
+            }
+        }
         let mut primary = Vec::new();
         let mut extra = Vec::new();
         let mut seen = HashSet::new();
-        for token in tokens {
-            let hits = if is_hanzi_query(token) {
-                self.exact_word_hits(token, 6)?
-            } else {
-                self.search_non_hanzi(token, 6)?
-            };
+        for hits in grouped {
             let mut first = true;
             for hit in hits {
                 if !seen.insert(hit.id) {
@@ -765,35 +1395,19 @@ impl Db {
     }
 
     fn search_latin(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
-        let escaped = like_escape(q);
-        let prefix = format!("{escaped}%");
-        let contains = format!("%{escaped}%");
-        let use_contains = q.chars().count() >= 3;
-        let where_sql = if use_contains {
-            "(e.pack_id = 'en-vi' OR (e.pinyin IS NULL AND IFNULL(e.pinyin_norm,'') = '')) \
-             AND (e.simplified = ?2 COLLATE NOCASE OR e.simplified LIKE ?3 ESCAPE '\\' OR e.simplified LIKE ?4 ESCAPE '\\')"
-        } else {
-            "(e.pack_id = 'en-vi' OR (e.pinyin IS NULL AND IFNULL(e.pinyin_norm,'') = '')) \
-             AND (e.simplified = ?2 COLLATE NOCASE OR e.simplified LIKE ?3 ESCAPE '\\')"
-        };
         let sql = LOOKUP_SQL
-            .replace("{where}", where_sql)
             .replace(
-                "{order}",
-                "CASE WHEN simplified = ?2 COLLATE NOCASE THEN 0 WHEN simplified LIKE ?3 ESCAPE '\\' THEN 1 ELSE 2 END, LENGTH(simplified), id",
-            );
+                "{where}",
+                "(e.pack_id = 'en-vi' OR (e.pinyin IS NULL AND IFNULL(e.pinyin_norm,'') = '')) \
+                 AND e.simplified = ?2 COLLATE NOCASE",
+            )
+            .replace("{order}", "LENGTH(simplified), id");
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-        if use_contains {
-            let rows = stmt
-                .query_map(params![limit, q, prefix, contains], map_hit)
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
-        } else {
-            let rows = stmt
-                .query_map(params![limit, q, prefix], map_hit)
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
-        }
+        let rows = stmt
+            .query_map(params![limit, q], map_hit)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     fn search_hanzi(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
@@ -805,7 +1419,8 @@ impl Db {
         let rows = stmt
             .query_map(params![limit, q, like], map_hit)
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     fn search_pinyin(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
@@ -823,20 +1438,26 @@ impl Db {
                     "(e.pinyin_norm = ?2 OR e.pinyin_num LIKE ?3 OR e.pinyin_norm LIKE ?4)"
                 },
             )
-            .replace("{order}", "CASE WHEN pinyin_norm = ?2 THEN 0 ELSE 1 END, LENGTH(simplified), id");
+            .replace(
+                "{order}",
+                "CASE WHEN pinyin_norm = ?2 THEN 0 ELSE 1 END, LENGTH(simplified), id",
+            );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         if exact_only {
             let rows = stmt
                 .query_map(params![limit, norm], map_hit)
                 .map_err(|e| e.to_string())?;
-            return rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
+            return rows
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string());
         }
         let num_like = format!("{}%", q.trim().to_lowercase());
         let norm_like = format!("{norm}%");
         let rows = stmt
             .query_map(params![limit, norm, num_like, norm_like], map_hit)
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     fn search_gloss(&self, q: &str, limit: i64) -> Result<Vec<SearchHit>, String> {
@@ -864,28 +1485,34 @@ impl Db {
             FROM ranked r WHERE r.rn = 1
             LIMIT ?1
         "#;
+            let fts_query = fts_whole_words(&fts);
             let fts_hits = (|| -> Result<Vec<SearchHit>, String> {
                 let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
                 let rows = stmt
-                    .query_map(params![limit, fts], map_hit)
+                    .query_map(params![limit, fts_query], map_hit)
                     .map_err(|e| e.to_string())?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())
             })();
             if let Ok(hits) = fts_hits {
                 hits
             } else {
-                let like = format!("%{q}%");
+                let like = whole_word_like(&fts);
                 let sql2 = LOOKUP_SQL
                     .replace(
                         "{where}",
-                        "EXISTS (SELECT 1 FROM senses s WHERE s.entry_id = e.id AND s.gloss_vi LIKE ?2)",
+                        &format!(
+                            "EXISTS (SELECT 1 FROM senses s WHERE s.entry_id = e.id AND {} LIKE ?2 ESCAPE '\\')",
+                            folded_gloss("s.gloss_vi")
+                        ),
                     )
                     .replace("{order}", "LENGTH(simplified), id");
                 let mut stmt2 = self.conn.prepare(&sql2).map_err(|e| e.to_string())?;
                 let rows = stmt2
                     .query_map(params![limit, like], map_hit)
                     .map_err(|e| e.to_string())?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
             }
         };
         let extra = self.search_by_override(q, limit)?;
@@ -896,18 +1523,22 @@ impl Db {
         if q.trim().is_empty() || !self.gloss_override_table() {
             return Ok(vec![]);
         }
-        let like = format!("%{}%", like_escape(q.trim()));
+        let like = whole_word_like(q);
         let sql = LOOKUP_SQL
             .replace(
                 "{where}",
-                "EXISTS (SELECT 1 FROM gloss_overrides o WHERE o.simplified = e.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '') AND o.gloss_vi LIKE ?2 ESCAPE '\\')",
+                &format!(
+                    "EXISTS (SELECT 1 FROM gloss_overrides o WHERE o.simplified = e.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '') AND {} LIKE ?2 ESCAPE '\\')",
+                    folded_gloss("o.gloss_vi")
+                ),
             )
             .replace("{order}", "LENGTH(simplified), id");
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![limit, like], map_hit)
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     pub fn get_entry(&self, id: i64) -> Result<EntryDetail, String> {
@@ -975,12 +1606,19 @@ impl Db {
         Ok(entry)
     }
 
-    pub fn set_gloss_override(&self, entry_id: i64, glosses: &[String]) -> Result<EntryDetail, String> {
+    pub fn set_gloss_override(
+        &self,
+        entry_id: i64,
+        glosses: &[String],
+    ) -> Result<EntryDetail, String> {
         let cleaned = clean_glosses(glosses)?;
         let (simplified, pinyin_num) = self.entry_head(entry_id)?;
         let original = self.sense_texts(entry_id)?;
         self.begin_durable();
-        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
         tx.execute(
             "DELETE FROM gloss_overrides WHERE simplified = ?1 AND pinyin_num = ?2",
             params![simplified, pinyin_num],
@@ -1047,7 +1685,9 @@ impl Db {
         let rows = stmt
             .query_map(params![id], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
-        let mut out = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let mut out = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
         for gloss in &mut out {
             *gloss = gloss.trim().to_string();
         }
@@ -1067,7 +1707,11 @@ impl Db {
         Ok(())
     }
 
-    fn override_sense_rows(&self, simplified: &str, pinyin_num: &str) -> Result<Vec<Sense>, String> {
+    fn override_sense_rows(
+        &self,
+        simplified: &str,
+        pinyin_num: &str,
+    ) -> Result<Vec<Sense>, String> {
         if !self.gloss_override_table() {
             return Ok(vec![]);
         }
@@ -1087,25 +1731,7 @@ impl Db {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
-    }
-
-    fn override_first_gloss(&self, entry_id: i64) -> Result<Option<String>, String> {
-        if !self.gloss_override_table() {
-            return Ok(None);
-        }
-        self.conn
-            .query_row(
-                "SELECT o.gloss_vi FROM entries e
-                 JOIN gloss_overrides o
-                   ON o.simplified = e.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '')
-                 WHERE e.id = ?1
-                 ORDER BY o.ord
-                 LIMIT 1",
-                params![entry_id],
-                |r| r.get(0),
-            )
-            .optional()
+        rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     }
 
@@ -1113,7 +1739,11 @@ impl Db {
         if ids.is_empty() || !self.gloss_override_table() {
             return Ok(HashMap::new());
         }
-        let list = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        let list = ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
         let sql = format!(
             "SELECT e.id, o.gloss_vi
              FROM entries e
@@ -1211,13 +1841,17 @@ impl Db {
                 })
             })
             .map_err(|e| e.to_string())?;
-        let mut items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let mut items = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
         self.overlay_history(&mut items)?;
         Ok(items)
     }
 
     pub fn clear_history(&self) -> Result<(), String> {
-        self.conn.execute("DELETE FROM history", []).map_err(|e| e.to_string())?;
+        self.conn
+            .execute("DELETE FROM history", [])
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1234,7 +1868,10 @@ impl Db {
                 .map_err(|e| e.to_string())?;
             if exists > 0 {
                 self.conn
-                    .execute("DELETE FROM favorites WHERE entry_id = ?1", params![entry_id])
+                    .execute(
+                        "DELETE FROM favorites WHERE entry_id = ?1",
+                        params![entry_id],
+                    )
                     .map_err(|e| e.to_string())?;
                 Ok(false)
             } else {
@@ -1257,7 +1894,11 @@ impl Db {
         }
         let exists: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM packs WHERE id = ?1", params![pack_id], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM packs WHERE id = ?1",
+                params![pack_id],
+                |r| r.get(0),
+            )
             .map_err(|e| e.to_string())?;
         if exists == 0 {
             return Err("Không thấy gói này.".into());
@@ -1305,7 +1946,9 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], map_hit).map_err(|e| e.to_string())?;
-        let mut hits = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let mut hits = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
         self.overlay_hits(&mut hits)?;
         Ok(hits)
     }
@@ -1330,121 +1973,14 @@ impl Db {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
-    }
-
-    pub fn lookup_word(&self, word: &str) -> Option<(i64, String, String)> {
-        let sql = "SELECT e.id, e.simplified, s.gloss_vi
-                 FROM entries e
-                 JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
-                 JOIN senses s ON s.entry_id = e.id
-                 WHERE e.simplified = ?1 OR e.traditional = ?1
-                 ORDER BY p.priority DESC, s.ord
-                 LIMIT 1";
-        let hit = if let Some(hit) = self
-            .conn
-            .query_row(sql, params![word], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()
-            .ok()
-            .flatten()
-        {
-            Some(hit)
-        } else {
-            let sql_ci = "SELECT e.id, e.simplified, s.gloss_vi
-                 FROM entries e
-                 JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
-                 JOIN senses s ON s.entry_id = e.id
-                 WHERE (e.pack_id = 'en-vi' OR e.pinyin IS NULL)
-                   AND e.simplified = ?1 COLLATE NOCASE
-                 ORDER BY p.priority DESC, s.ord
-                 LIMIT 1";
-            self.conn
-                .query_row(sql_ci, params![word], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()
-                .ok()
-                .flatten()
-        };
-        hit.map(|(id, head, gloss)| {
-            let gloss = self.override_first_gloss(id).ok().flatten().unwrap_or(gloss);
-            (id, head, gloss)
-        })
-    }
-
-    pub fn lookup_vi_phrase(&self, phrase: &str, want_latin: bool, exact_only: bool) -> Option<SearchHit> {
-        let phrase = phrase.trim();
-        if phrase.is_empty() {
-            return None;
-        }
-        let pattern = if exact_only {
-            format!("{}%", like_escape(phrase))
-        } else {
-            format!("%{}%", like_escape(phrase))
-        };
-        let mut best: Option<(i32, usize, SearchHit)> = None;
-        self.collect_vi_overrides(&pattern, want_latin, phrase, exact_only, &mut best);
-        self.collect_vi_senses(&pattern, want_latin, phrase, exact_only, &mut best);
-        best.map(|(_, _, hit)| hit)
-    }
-
-    fn collect_vi_overrides(
-        &self,
-        pattern: &str,
-        want_latin: bool,
-        phrase: &str,
-        exact_only: bool,
-        best: &mut Option<(i32, usize, SearchHit)>,
-    ) {
-        if !self.gloss_override_table() {
-            return;
-        }
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, o.gloss_vi, e.pack_id
-             FROM gloss_overrides o
-             JOIN entries e ON e.simplified = o.simplified AND o.pinyin_num = IFNULL(e.pinyin_num, '')
-             JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
-             WHERE o.gloss_vi LIKE ?1 ESCAPE '\\'
-             ORDER BY LENGTH(o.gloss_vi), p.priority DESC, o.ord
-             LIMIT 40",
-        ) else {
-            return;
-        };
-        let Ok(rows) = stmt.query_map(params![pattern], map_hit) else {
-            return;
-        };
-        for row in rows.flatten() {
-            consider_vi_hit(best, row, want_latin, phrase, exact_only);
-        }
-    }
-
-    fn collect_vi_senses(
-        &self,
-        pattern: &str,
-        want_latin: bool,
-        phrase: &str,
-        exact_only: bool,
-        best: &mut Option<(i32, usize, SearchHit)>,
-    ) {
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT e.id, e.simplified, e.traditional, e.pinyin, e.hsk, s.gloss_vi, e.pack_id
-             FROM senses s
-             JOIN entries e ON e.id = s.entry_id
-             JOIN packs p ON p.id = e.pack_id AND p.enabled = 1
-             WHERE s.gloss_vi LIKE ?1 ESCAPE '\\'
-             ORDER BY LENGTH(s.gloss_vi), p.priority DESC
-             LIMIT 40",
-        ) else {
-            return;
-        };
-        let Ok(rows) = stmt.query_map(params![pattern], map_hit) else {
-            return;
-        };
-        for row in rows.flatten() {
-            consider_vi_hit(best, row, want_latin, phrase, exact_only);
-        }
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     pub fn rebuild_fts(&self) -> Result<(), String> {
-        self.conn.execute("DELETE FROM fts_entries", []).map_err(|e| e.to_string())?;
+        self.conn
+            .execute("DELETE FROM fts_entries", [])
+            .map_err(|e| e.to_string())?;
         self.conn
             .execute(
                 "INSERT INTO fts_entries (simplified, traditional, pinyin_norm, pinyin_num, gloss_vi, entry_id)
@@ -1546,7 +2082,9 @@ impl Db {
         };
         let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
         let rows = stmt.query_map([], map_hit).map_err(|e| e.to_string())?;
-        let mut hits = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let mut hits = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
         self.overlay_hits(&mut hits)?;
         Ok(hits)
     }
@@ -1617,7 +2155,9 @@ impl Db {
                     ((interval as f64) * 1.2).round().max(1.0) as i64
                 };
                 reps += 1;
-                (now + Duration::days(interval)).format("%Y-%m-%d %H:%M:%S").to_string()
+                (now + Duration::days(interval))
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
             }
             _ => {
                 interval = match reps {
@@ -1626,7 +2166,9 @@ impl Db {
                     _ => ((interval as f64) * ease).round().max(1.0) as i64,
                 };
                 reps += 1;
-                (now + Duration::days(interval)).format("%Y-%m-%d %H:%M:%S").to_string()
+                (now + Duration::days(interval))
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
             }
         };
         let last = now.format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1657,7 +2199,9 @@ impl Db {
                     [],
                 )
                 .map_err(|e| e.to_string())?;
-            self.conn.execute("DELETE FROM favorites", []).map_err(|e| e.to_string())?;
+            self.conn
+                .execute("DELETE FROM favorites", [])
+                .map_err(|e| e.to_string())?;
             Ok(())
         })();
         self.end_durable();
@@ -1710,6 +2254,165 @@ mod search_sentence {
     fn single_word_stays_a_headword() {
         let hits = open_core().search("你好", 20).unwrap();
         assert!(hits.iter().any(|h| h.simplified == "你好"), "{hits:?}");
+    }
+
+    #[test]
+    fn finer_split_is_not_a_new_combination() {
+        let coarse = vec!["南京市".to_string(), "长江大桥".to_string()];
+        let finer = vec![
+            "南京".to_string(),
+            "市".to_string(),
+            "长江".to_string(),
+            "大桥".to_string(),
+        ];
+        assert!(is_refinement(&finer, &coarse));
+        let other = vec![
+            "南京".to_string(),
+            "市长".to_string(),
+            "江".to_string(),
+            "大桥".to_string(),
+        ];
+        assert!(!is_refinement(&other, &coarse));
+    }
+
+    fn mem_words(words: &[&str]) -> Db {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE packs (
+               id TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               priority INTEGER NOT NULL DEFAULT 0,
+               enabled INTEGER NOT NULL DEFAULT 1
+             );
+             CREATE TABLE entries (
+               id INTEGER PRIMARY KEY,
+               simplified TEXT NOT NULL,
+               traditional TEXT,
+               pinyin TEXT,
+               pinyin_num TEXT,
+               pinyin_norm TEXT,
+               hsk INTEGER,
+               pack_id TEXT NOT NULL
+             );
+             CREATE TABLE senses (
+               id INTEGER PRIMARY KEY,
+               entry_id INTEGER NOT NULL,
+               gloss_vi TEXT NOT NULL,
+               ord INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO packs (id, name) VALUES ('core', 'Lõi');",
+        )
+        .unwrap();
+        for (i, word) in words.iter().enumerate() {
+            let id = (i + 1) as i64;
+            conn.execute(
+                "INSERT INTO entries (id, simplified, pack_id) VALUES (?1, ?2, 'core')",
+                params![id, word],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO senses (entry_id, gloss_vi, ord) VALUES (?1, ?2, 0)",
+                params![id, word],
+            )
+            .unwrap();
+        }
+        Db { conn }
+    }
+
+    #[test]
+    fn ambiguous_sentence_keeps_the_other_cut() {
+        let db = mem_words(&["研究", "研究生", "生命", "命", "起源"]);
+        let hits = db.search("研究生命起源", 40).unwrap();
+        let words: Vec<&str> = hits.iter().map(|h| h.simplified.as_str()).collect();
+        assert!(words.contains(&"研究"), "{words:?}");
+        assert!(words.contains(&"生命"), "{words:?}");
+        assert!(words.contains(&"研究生"), "{words:?}");
+        assert!(words.contains(&"起源"), "{words:?}");
+        let cuts: HashSet<i32> = hits.iter().filter_map(|h| h.cut).collect();
+        assert!(cuts.len() >= 2, "{words:?} cuts={cuts:?}");
+    }
+
+    #[test]
+    fn compound_lists_every_dictionary_cover() {
+        let db = mem_words(&["汉南区", "汉南", "汉", "南", "区"]);
+        let cuts = db.segment_cuts("汉南区").unwrap();
+        assert!(cuts.iter().any(|cut| cut == &vec!["汉南区".to_string()]), "{cuts:?}");
+        assert!(
+            cuts.iter().any(|cut| cut == &vec!["汉南".to_string(), "区".to_string()]),
+            "{cuts:?}"
+        );
+        assert!(
+            cuts.iter()
+                .any(|cut| cut == &vec!["汉".to_string(), "南".to_string(), "区".to_string()]),
+            "{cuts:?}"
+        );
+        assert!(!cuts.iter().any(|cut| cut.iter().any(|word| word == "南区")), "{cuts:?}");
+
+        let hits = db.search("汉南区", 40).unwrap();
+        let words: Vec<&str> = hits.iter().map(|hit| hit.simplified.as_str()).collect();
+        assert!(words.contains(&"汉南区"), "{words:?}");
+        assert!(words.contains(&"汉南"), "{words:?}");
+        assert!(words.contains(&"汉") && words.contains(&"南") && words.contains(&"区"), "{words:?}");
+    }
+
+    #[test]
+    fn hannan_covers_in_the_core_dictionary() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/core.sqlite");
+        if !path.exists() {
+            return;
+        }
+        let hits = open_core().search("汉南区", 40).unwrap();
+        let words: Vec<&str> = hits.iter().map(|hit| hit.simplified.as_str()).collect();
+        assert!(words.contains(&"汉南区"), "{words:?}");
+        assert!(words.contains(&"汉南"), "{words:?}");
+        assert!(words.contains(&"汉") && words.contains(&"南") && words.contains(&"区"), "{words:?}");
+        assert!(!words.contains(&"南区"), "{words:?}");
+    }
+}
+
+#[cfg(test)]
+mod latin_and_vi_exact {
+    use super::*;
+
+    fn mem() -> Db {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE packs (
+               id TEXT PRIMARY KEY, name TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1
+             );
+             CREATE TABLE entries (
+               id INTEGER PRIMARY KEY, simplified TEXT NOT NULL, traditional TEXT, pinyin TEXT,
+               pinyin_num TEXT, pinyin_norm TEXT, hsk INTEGER, pack_id TEXT NOT NULL
+             );
+             CREATE TABLE senses (
+               id INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL, gloss_vi TEXT NOT NULL, ord INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO packs (id, name, priority) VALUES ('en-vi', 'Anh', 1), ('core', 'Lõi', 2);
+             INSERT INTO entries (id, simplified, pack_id) VALUES
+               (1, 'sensor', 'en-vi'), (2, 'sentence', 'en-vi');
+             INSERT INTO entries (id, simplified, pinyin, pinyin_num, pinyin_norm, pack_id) VALUES
+               (3, '泵', 'bơm', 'bom1', 'bom', 'core');
+             INSERT INTO senses (entry_id, gloss_vi, ord) VALUES
+               (1, 'cảm biến', 0), (2, 'câu', 0), (3, 'máy bơm, bơm nước', 0);",
+        )
+        .unwrap();
+        Db { conn }
+    }
+
+    #[test]
+    fn english_and_vietnamese_need_the_whole_word() {
+        let db = mem();
+        let partial: Vec<String> = db.search("sen", 20).unwrap().into_iter().map(|hit| hit.simplified).collect();
+        assert!(partial.is_empty(), "{partial:?}");
+        let english: Vec<String> = db.search("sensor", 20).unwrap().into_iter().map(|hit| hit.simplified).collect();
+        assert_eq!(english, vec!["sensor".to_string()]);
+
+        let stem: Vec<String> = db.search("bơ", 20).unwrap().into_iter().map(|hit| hit.simplified).collect();
+        assert!(stem.is_empty(), "{stem:?}");
+        let word: Vec<String> = db.search("bơm", 20).unwrap().into_iter().map(|hit| hit.simplified).collect();
+        assert_eq!(word, vec!["泵".to_string()]);
+        let phrase: Vec<String> = db.search("máy bơm", 20).unwrap().into_iter().map(|hit| hit.simplified).collect();
+        assert_eq!(phrase, vec!["泵".to_string()]);
     }
 }
 
@@ -1786,10 +2489,16 @@ mod gloss_override {
         assert!(!before.gloss_corrected);
         assert_eq!(before.senses[0].gloss_vi, "sai");
 
-        let edited = db.set_gloss_override(1, &["một".into(), "hai".into()]).unwrap();
+        let edited = db
+            .set_gloss_override(1, &["một".into(), "hai".into()])
+            .unwrap();
         assert!(edited.gloss_corrected);
         assert_eq!(
-            edited.senses.iter().map(|s| s.gloss_vi.as_str()).collect::<Vec<_>>(),
+            edited
+                .senses
+                .iter()
+                .map(|s| s.gloss_vi.as_str())
+                .collect::<Vec<_>>(),
             vec!["một", "hai"]
         );
         assert_eq!(edited.original_senses[0].gloss_vi, "sai");
@@ -1876,7 +2585,10 @@ mod wordbook_persist {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn fresh() -> (PathBuf, Db) {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let path = std::env::temp_dir().join(format!("hanyudict-fav-{stamp}.sqlite"));
         let _ = fs::remove_file(&path);
         remove_sidecars(&path);
@@ -1928,7 +2640,10 @@ mod wordbook_persist {
         let wal_len = fs::metadata(sqlite_sidecar(&path, "-wal"))
             .map(|m| m.len())
             .unwrap_or(0);
-        assert_eq!(wal_len, 0, "sổ từ phải nằm trong file chính, không chỉ trong WAL");
+        assert_eq!(
+            wal_len, 0,
+            "sổ từ phải nằm trong file chính, không chỉ trong WAL"
+        );
         drop(db);
         remove_sidecars(&path);
         let conn = Connection::open(&path).unwrap();

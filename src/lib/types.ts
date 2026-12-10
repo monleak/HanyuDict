@@ -6,6 +6,8 @@ export type SearchHit = {
   hsk?: number | null;
   gloss: string;
   packId: string;
+  /** Nhóm tách câu. Chỉ có khi tra cả câu. */
+  cut?: number | null;
 };
 
 export type Sense = { glossVi: string; source?: string | null };
@@ -69,19 +71,6 @@ export type AddEntryResult = {
   updated: boolean;
 };
 
-export type TranslateSegment = {
-  src: string;
-  dst: string;
-  entryId?: number | null;
-};
-
-export type TranslateResult = {
-  text: string;
-  engine: string;
-  note: string;
-  segments: TranslateSegment[];
-};
-
 export type AppInfo = {
   coreVersion: string;
   coreName: string;
@@ -109,9 +98,7 @@ export type ReviewGrade = 1 | 2 | 3;
 
 export type ReviewMode = "flash" | "quiz" | "pinyin" | "match" | "scramble";
 
-export type TranslateDir = "zh-vi" | "vi-zh" | "en-vi" | "vi-en";
-
-export type Tab = "search" | "translate" | "favorites" | "packs" | "settings";
+export type Tab = "search" | "favorites" | "packs" | "settings";
 
 export function isLatinHead(s: string | null | undefined): boolean {
   if (!s) return false;
