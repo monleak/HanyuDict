@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { directionLabel, faceText, modeLabel, queuePos, scorePinyin } from "../lib/review";
+import { useEffect, useRef, useState } from "react";
+import { directionLabel, faceText, hanziOf, modeLabel, queuePos, revealGloss, scoreHanzi, scorePinyin } from "../lib/review";
 import { isLatinHead } from "../lib/types";
 import type { ReviewGrade } from "../lib/types";
 import { EntryLink, ReviewFrame, ReviewSummary, type ReviewSessionProps } from "./ReviewChrome";
@@ -10,6 +10,8 @@ type Round = { step: number; value: string; verdict: ReviewGrade | null };
 export default function PinyinReview({ cards, script, direction, onGrade, onExit, onOpenEntry }: ReviewSessionProps) {
   const session = useReviewQueue(cards, onGrade);
   const card = session.card;
+  const typeHanzi = direction === "vi-zh";
+  const ime = useRef(false);
   const [round, setRound] = useState<Round>({ step: 0, value: "", verdict: null });
   let view = round;
   if (card && round.step !== session.step) {
@@ -25,7 +27,12 @@ export default function PinyinReview({ cards, script, direction, onGrade, onExit
   function submit() {
     if (!card || view.verdict != null || session.busy) return;
     const value = view.value.trim();
-    if (!value || !card.pinyin) return;
+    if (!value) return;
+    if (typeHanzi) {
+      setRound({ step: session.step, value: view.value, verdict: scoreHanzi(value, card) });
+      return;
+    }
+    if (!card.pinyin) return;
     setRound({ step: session.step, value: view.value, verdict: scorePinyin(value, card.pinyin) });
   }
 
@@ -59,6 +66,7 @@ export default function PinyinReview({ cards, script, direction, onGrade, onExit
   const promptHanzi = direction === "zh-vi";
   const verdict = view.verdict;
   const note = verdict === 3 ? "Đúng" : verdict === 2 ? "Gần đúng" : verdict === 1 ? "Chưa đúng" : "";
+  const gloss = verdict != null ? revealGloss(card, prompt) : null;
 
   return (
     <ReviewFrame
@@ -80,7 +88,7 @@ export default function PinyinReview({ cards, script, direction, onGrade, onExit
       }
       hint={
         <>
-          Gõ phiên âm có dấu hoặc có số. <EntryLink onOpen={() => onOpenEntry(card.id)} />
+          {typeHanzi ? "Gõ chữ Hán." : "Gõ phiên âm có dấu hoặc có số."} <EntryLink onOpen={() => onOpenEntry(card.id)} />
         </>
       }
     >
@@ -96,18 +104,37 @@ export default function PinyinReview({ cards, script, direction, onGrade, onExit
         }}
       >
         <input
-          aria-label="Pinyin"
+          className={typeHanzi ? "han" : undefined}
+          aria-label={typeHanzi ? "Chữ Hán" : "Pinyin"}
+          lang={typeHanzi ? (script === "hant" ? "zh-TW" : "zh-CN") : undefined}
           autoFocus
+          autoComplete="off"
+          spellCheck={false}
           value={view.value}
           disabled={verdict != null}
-          placeholder="nǐ hǎo hoặc ni3 hao3"
+          placeholder={typeHanzi ? "chữ Hán" : "nǐ hǎo hoặc ni3 hao3"}
+          onCompositionStart={() => {
+            ime.current = true;
+          }}
+          onCompositionEnd={() => {
+            window.setTimeout(() => {
+              ime.current = false;
+            }, 0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.nativeEvent.isComposing || ime.current)) e.preventDefault();
+          }}
           onChange={(e) => setRound({ step: session.step, value: e.target.value, verdict: null })}
         />
         {verdict != null ? (
-          <p className={verdict === 1 ? "drill-note miss" : "drill-note"} role="status">
-            {note}
-            {card.pinyin ? <span className="flash-py"> {card.pinyin}</span> : null}
-          </p>
+          <div className="drill-result" role="status">
+            <p className={verdict === 1 ? "drill-note miss" : "drill-note"}>
+              {note}
+              {typeHanzi ? <span className="drill-han">{hanziOf(card, script)}</span> : null}
+              {card.pinyin ? <span className="flash-py"> {card.pinyin}</span> : null}
+            </p>
+            {gloss ? <p className="drill-gloss">{gloss}</p> : null}
+          </div>
         ) : null}
       </form>
     </ReviewFrame>

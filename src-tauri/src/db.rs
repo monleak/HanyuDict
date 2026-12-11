@@ -2672,4 +2672,53 @@ mod wordbook_persist {
         drop(db);
         cleanup(&path);
     }
+
+    #[test]
+    fn learned_word_stays_in_the_book_when_it_is_not_due() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hanyudict-review-{stamp}.sqlite"));
+        let _ = fs::remove_file(&path);
+        remove_sidecars(&path);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entries (
+               id INTEGER PRIMARY KEY,
+               simplified TEXT NOT NULL,
+               traditional TEXT,
+               pinyin TEXT,
+               pinyin_num TEXT,
+               hsk INTEGER,
+               pack_id TEXT NOT NULL
+             );
+             CREATE TABLE senses (
+               id INTEGER PRIMARY KEY,
+               entry_id INTEGER NOT NULL,
+               gloss_vi TEXT NOT NULL,
+               ord INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE favorites (
+               entry_id INTEGER PRIMARY KEY,
+               saved_at TEXT NOT NULL
+             );
+             INSERT INTO entries (id, simplified, pinyin, pack_id) VALUES (1, '你好', 'nǐ hǎo', 'core');
+             INSERT INTO senses (entry_id, gloss_vi) VALUES (1, 'xin chào');
+             INSERT INTO favorites (entry_id, saved_at) VALUES (1, datetime('now'));",
+        )
+        .unwrap();
+        ensure_aux_tables(&conn).unwrap();
+        let db = Db { conn };
+        db.grade_review(1, 3).unwrap();
+        let due = db.list_review_queue(true).unwrap();
+        let all = db.list_review_queue(false).unwrap();
+        let saved = db.list_favorites().unwrap();
+        assert!(due.is_empty(), "từ vừa nhớ rõ chưa đến hạn");
+        assert_eq!(all.len(), 1, "bỏ lọc đến hạn vẫn phải thấy từ trong sổ");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(all[0].simplified, "你好");
+        drop(db);
+        cleanup(&path);
+    }
 }

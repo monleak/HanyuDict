@@ -877,27 +877,6 @@ html.cap-html #root,
   width: 100%;
   max-width: 100%;
 }
-.wordbook-pack {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--muted);
-}
-.wordbook-pack select {
-  padding: 8px 12px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--ink);
-  max-width: 240px;
-}
-.wordbook-pack select:focus {
-  outline: none;
-  border-color: var(--seal);
-  box-shadow: 0 0 0 3px rgba(239, 35, 60, 0.18);
-}
-
 .flash-check {
   display: flex;
   align-items: center;
@@ -1054,9 +1033,29 @@ html.cap-html #root,
   min-width: 0;
 }
 .drill-prompt { text-align: center; max-width: min(640px, 100%); }
+.drill-result {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: min(640px, 100%);
+}
 .drill-note { margin: 0; color: var(--ink); font-size: 15px; text-align: center; }
 .drill-note.miss { color: var(--seal); }
 .drill-note .flash-py { margin-left: 6px; }
+.drill-note .drill-han {
+  margin-left: 6px;
+  font-family: "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", var(--font-ui);
+  font-size: 22px;
+}
+.drill-gloss {
+  margin: 0;
+  max-width: 36ch;
+  font-size: 18px;
+  line-height: 1.45;
+  text-align: center;
+  color: var(--ink);
+}
 
 .quiz-choices {
   width: min(640px, 100%);
@@ -1130,6 +1129,10 @@ html.cap-html #root,
   text-align: center;
   font-size: 20px;
   font-family: var(--font-display);
+}
+.pinyin-field input.han {
+  font-family: "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", var(--font-ui);
+  font-size: 22px;
 }
 .pinyin-field input::placeholder { color: var(--muted); }
 .pinyin-field input:focus {

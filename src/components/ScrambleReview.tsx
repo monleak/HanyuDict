@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { directionLabel, hanziOf, modeLabel, queuePos, scramblePrompt, scrambleTiles, type ScrambleTile } from "../lib/review";
+import { directionLabel, hanziOf, modeLabel, queuePos, revealGloss, scramblePrompt, scrambleTiles, type ScrambleTile } from "../lib/review";
 import { isLatinHead } from "../lib/types";
 import type { ReviewGrade } from "../lib/types";
 import { EntryLink, ReviewFrame, ReviewSummary, type ReviewSessionProps } from "./ReviewChrome";
@@ -86,6 +86,7 @@ export default function ScrambleReview({ cards, script, direction, onGrade, onEx
 
   const prompt = scramblePrompt(card, direction);
   const promptPinyin = direction === "zh-vi" && Boolean(card.pinyin?.trim());
+  const gloss = view.verdict != null ? revealGloss(card, prompt) : null;
   const ready = view.placed.length > 0 && view.bank.length === 0;
 
   return (
@@ -136,11 +137,14 @@ export default function ScrambleReview({ cards, script, direction, onGrade, onEx
           ))}
         </div>
         {view.verdict != null ? (
-          <p className={view.verdict === 1 ? "drill-note miss" : "drill-note"} role="status">
-            {view.verdict === 3 ? "Đúng" : "Chưa đúng"}
-          </p>
+          <div className="drill-result" role="status">
+            <p className={view.verdict === 1 ? "drill-note miss" : "drill-note"}>
+              {view.verdict === 3 ? "Đúng" : "Chưa đúng"}
+            </p>
+            {view.verdict === 1 ? <span className={isLatinHead(head) ? "flash-hanzi latin" : "flash-hanzi"}>{head}</span> : null}
+            {gloss ? <p className="drill-gloss">{gloss}</p> : null}
+          </div>
         ) : null}
-        {view.verdict === 1 ? <span className={isLatinHead(head) ? "flash-hanzi latin" : "flash-hanzi"}>{head}</span> : null}
       </div>
     </ReviewFrame>
   );

@@ -635,10 +635,8 @@ function App() {
         {tab === "favorites" && (
           <Wordbook
             favorites={favorites}
-            packs={packs}
             script={script}
             onStatus={setStatus}
-            onAddPack={addPackToWordbook}
             onOpenEntry={(id) => {
               void focusEntry(id);
             }}

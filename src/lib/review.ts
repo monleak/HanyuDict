@@ -114,15 +114,43 @@ export function canScramble(card: SearchHit, script: Script): boolean {
   return count >= 2;
 }
 
+export function canTypeHanzi(card: SearchHit, script: Script): boolean {
+  const head = hanziOf(card, script).trim();
+  return head.length > 0 && !isLatinHead(head);
+}
+
+export function revealGloss(card: SearchHit, prompt: string): string | null {
+  const gloss = card.gloss.trim();
+  if (!gloss || gloss === prompt.trim()) return null;
+  return gloss;
+}
+
+export function scoreHanzi(input: string, card: SearchHit): ReviewGrade {
+  const typed = compactHan(input);
+  if (!typed || !HAN.test(typed)) return 1;
+  const answers = [card.simplified, card.traditional ?? ""].map(compactHan).filter((item) => item.length > 0);
+  return answers.some((item) => item === typed) ? 3 : 1;
+}
+
 export function prepareReview(
   cards: SearchHit[],
   mode: ReviewMode,
   script: Script,
+  direction: ReviewDir = "zh-vi",
 ): { cards: SearchHit[]; reason?: string; skipped: number } {
   if (mode === "pinyin") {
-    const next = cards.filter((card) => (card.pinyin ?? "").trim().length > 0);
+    const typingHanzi = direction === "vi-zh";
+    const next = cards.filter((card) =>
+      typingHanzi ? canTypeHanzi(card, script) : (card.pinyin ?? "").trim().length > 0,
+    );
     const skipped = cards.length - next.length;
-    if (next.length === 0) return { cards: [], reason: "Không có từ nào kèm pinyin.", skipped };
+    if (next.length === 0) {
+      return {
+        cards: [],
+        reason: typingHanzi ? "Không có từ nào để gõ chữ Hán." : "Không có từ nào kèm pinyin.",
+        skipped,
+      };
+    }
     return { cards: next, skipped };
   }
   if (mode === "scramble") {
@@ -206,6 +234,10 @@ export function advanceQueue<T>(queue: readonly T[], items: readonly { card: T; 
 
 function normChoice(text: string): string {
   return text.trim().toLocaleLowerCase();
+}
+
+function compactHan(text: string): string {
+  return text.trim().normalize("NFC").replace(/[\s\u3000]+/g, "");
 }
 
 function unitsOf(raw: string): Unit[] {
