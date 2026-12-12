@@ -183,6 +183,33 @@ kbd {
   background: var(--ink-soft);
   flex: none;
 }
+.version-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.settings-page .version-line { margin: 12px 0; color: var(--muted); }
+.version-update {
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--seal);
+  color: #fff;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.1s ease;
+}
+.version-update:hover { background: var(--seal-dark); }
+.version-update:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(239, 35, 60, 0.18);
+}
+.version-update:active { transform: scale(0.98); }
 
 .titlebar {
   height: 40px;

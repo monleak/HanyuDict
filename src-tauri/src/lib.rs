@@ -265,62 +265,8 @@ impl PipeEnabled for Db {
     }
 }
 
-/// Use a WebView2 Fixed Runtime next to the exe so a copied folder runs
-/// offline with no installer. No-op in `tauri dev` (folder is absent).
-fn prepare_portable_webview2() {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        if std::env::var_os("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER").is_some() {
-            return;
-        }
-        let Some(exe_dir) = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        else {
-            return;
-        };
-
-        let mut runtime = None;
-        let named = exe_dir.join("WebView2Runtime");
-        if named.join("msedgewebview2.exe").is_file() {
-            runtime = Some(named);
-        } else if let Ok(entries) = std::fs::read_dir(&exe_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                if p.is_dir() && name.contains("WebView2") && p.join("msedgewebview2.exe").is_file()
-                {
-                    runtime = Some(p);
-                    break;
-                }
-            }
-        }
-
-        if let Some(dir) = runtime {
-            for sid in ["*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)"] {
-                let _ = std::process::Command::new("icacls")
-                    .arg(&dir)
-                    .args(["/grant", sid])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-            // Called before any threads; required on rustc 1.87+ where set_var is unsafe.
-            unsafe {
-                std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", &dir);
-            }
-        }
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    prepare_portable_webview2();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())

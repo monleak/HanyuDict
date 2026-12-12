@@ -1,5 +1,5 @@
-# Build the portable Windows release (HanyuDict.exe + dictionary + WebView2)
-# and publish it when a version tag is pushed.
+# Build the Windows release (HanyuDict zip + offline WebView2 installer)
+# and publish both when a version tag is pushed.
 
 name: Release
 
@@ -89,30 +89,40 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Failed to extract Tatoeba" }
           }
 
-      - name: Build portable exe
+      - name: Build release
         run: |
           Set-ExecutionPolicy -Scope Process Bypass
           .\build-release.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Name release zip
+      - name: Prepare GitHub release files
         id: artifact
         run: |
+          $ErrorActionPreference = "Stop"
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $version = $env:GITHUB_REF_NAME.TrimStart("v")
           }
           $name = "HanyuDict-$version-windows-x64.zip"
-          Copy-Item "release\HanyuDict.zip" "release\$name" -Force
+          $wvName = "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+          $zip = Join-Path "release" $name
+          $wv = Join-Path "release" $wvName
+          Copy-Item "release\HanyuDict.zip" $zip -Force
+          if (-not (Test-Path $zip)) { throw "Missing $zip" }
+          if (-not (Test-Path $wv)) { throw "Missing offline WebView2 installer: $wv" }
+          if ((Get-Item $wv).Length -lt 80MB) { throw "WebView2 installer is too small to be the offline build." }
           $utf8 = New-Object System.Text.UTF8Encoding $false
           [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "name=$name`n", $utf8)
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "webview=$wvName`n", $utf8)
           [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`n", $utf8)
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.artifact.outputs.name }}
-          path: release/${{ steps.artifact.outputs.name }}
+          name: HanyuDict-${{ steps.artifact.outputs.version }}-windows-x64
+          path: |
+            release/${{ steps.artifact.outputs.name }}
+            release/${{ steps.artifact.outputs.webview }}
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -120,12 +130,19 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: HanyuDict ${{ steps.artifact.outputs.version }}
-          files: release/${{ steps.artifact.outputs.name }}
+          files: |
+            release/${{ steps.artifact.outputs.name }}
+            release/${{ steps.artifact.outputs.webview }}
           body: |
-            Bản portable Windows 10/11 64-bit.
+            Bản Windows 10/11 64-bit. Tải cả hai file:
 
-            1. Tải file zip.
-            2. Giải nén.
-            3. Mở `HanyuDict.exe`.
+            - `${{ steps.artifact.outputs.name }}`
+            - `${{ steps.artifact.outputs.webview }}`
 
-            Không cần cài đặt. Máy đích không cần mạng để chạy.
+            1. Giải nén file zip.
+            2. Mở `HanyuDict.exe`.
+
+            Máy đích cần WebView2 Runtime (x64). Windows 11 thường đã có sẵn.
+            Nếu app không mở được, chạy file cài offline ở trên (không cần mạng), rồi mở lại app.
+
+            File zip không nhúng WebView2.

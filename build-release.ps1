@@ -16,7 +16,7 @@ function Need-Command([string]$Name, [string]$Hint) {
 
 Write-Host ""
 Write-Host "============================================"
-Write-Host "  HanyuDict - goi ZIP chay tren may khac"
+Write-Host "  HanyuDict - ZIP va bo cai WebView2 offline"
 Write-Host "============================================"
 Write-Host ""
 
@@ -122,12 +122,14 @@ if (-not (Test-Path $icon)) {
   if ($LASTEXITCODE -ne 0) { Fail "Khong tao duoc icon." }
 }
 
-Write-Host "[2/5] Tai WebView2 Fixed Runtime (may build can mang lan nay)..."
+Write-Host "[2/5] Tai bo cai WebView2 offline (may build can mang lan nay)..."
 $fetch = Join-Path $PSScriptRoot "data\scripts\fetch-webview2.ps1"
 & powershell -NoProfile -ExecutionPolicy Bypass -File $fetch
-if ($LASTEXITCODE -ne 0) { Fail "Khong tai duoc WebView2 Runtime." }
-$wv = Join-Path $PSScriptRoot "src-tauri\WebView2Runtime\msedgewebview2.exe"
-if (-not (Test-Path $wv)) { Fail "Thieu src-tauri\WebView2Runtime\msedgewebview2.exe" }
+if ($LASTEXITCODE -ne 0) { Fail "Khong tai duoc bo cai WebView2 offline." }
+$wvName = "MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+$wvSrc = Join-Path $PSScriptRoot "src-tauri\webview2-cache\$wvName"
+if (-not (Test-Path $wvSrc)) { Fail "Thieu $wvName" }
+if ((Get-Item $wvSrc).Length -lt 80MB) { Fail "Bo cai WebView2 qua nho, co the khong phai ban offline." }
 
 Write-Host "[3/5] Cai dependency npm..."
 & npm.cmd install
@@ -165,11 +167,6 @@ New-Item -ItemType Directory -Force -Path $release | Out-Null
 Copy-Item $exeSrc (Join-Path $appDir "HanyuDict.exe") -Force
 Copy-Item (Join-Path $PSScriptRoot "src-tauri\resources\*") (Join-Path $appDir "resources") -Force
 
-$wvSrc = Join-Path $PSScriptRoot "src-tauri\WebView2Runtime"
-$wvDst = Join-Path $appDir "WebView2Runtime"
-& robocopy $wvSrc $wvDst /E /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
-if ($LASTEXITCODE -ge 8) { Fail "Khong chep duoc WebView2Runtime." }
-
 foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
   $from = Join-Path $env:SystemRoot "System32\$dll"
   if (Test-Path $from) { Copy-Item $from $appDir -Force }
@@ -181,7 +178,11 @@ foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
   "1. Giai nen file zip ra o dia may hoac USB."
   "2. Mo thu muc HanyuDict roi chay HanyuDict.exe"
   ""
-  "Khong can cai dat, khong can mang."
+  "May dich can WebView2 Runtime (x64). Windows 11 thuong da co san."
+  "Neu app khong mo duoc, chay file cai offline nam canh file zip:"
+  "  MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+  "Cai mot lan, khong can mang. Roi mo lai HanyuDict.exe."
+  ""
   "May dich: Windows 10/11 64-bit."
   "Khong chay tu duong mang UNC (\\server\share)."
 ) | Set-Content -Path (Join-Path $appDir "DOC-CHAY.txt") -Encoding UTF8
@@ -192,6 +193,10 @@ Write-Host "Dang nen ZIP..."
 & tar.exe -a -c -f $zip -C $stage "HanyuDict"
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zip)) { Fail "Khong tao duoc release\HanyuDict.zip" }
 
+$wvDst = Join-Path $release $wvName
+Copy-Item $wvSrc $wvDst -Force
+if (-not (Test-Path $wvDst)) { Fail "Khong chep duoc bo cai WebView2 vao thu muc release." }
+
 Remove-Item $stage -Recurse -Force
 
 Write-Host ""
@@ -199,10 +204,12 @@ Write-Host "============================================"
 Write-Host "  Xong."
 Write-Host "============================================"
 Write-Host ""
-Write-Host "Copy file nay sang may kia:"
+Write-Host "Copy hai file nay sang may kia (de canh nhau):"
 Write-Host "  $zip"
+Write-Host "  $wvDst"
 Write-Host ""
 Write-Host "May kia: giai nen zip, roi mo HanyuDict.exe"
+Write-Host "Neu thieu WebView2, chay file cai offline o tren (khong can mang)."
 Write-Host ""
 
 if ($env:GITHUB_ACTIONS -eq "true") {

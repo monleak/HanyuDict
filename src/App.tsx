@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import { version as packagedVersion } from "../package.json";
 import { listen } from "@tauri-apps/api/event";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { readImage } from "@tauri-apps/plugin-clipboard-manager";
@@ -18,7 +19,9 @@ import PacksScreen from "./components/PacksScreen";
 import SearchScreen from "./components/SearchScreen";
 import SettingsScreen from "./components/SettingsScreen";
 import TitleBar from "./components/TitleBar";
+import VersionLine from "./components/VersionLine";
 import Wordbook from "./components/Wordbook";
+import { checkForUpdate, openReleasePage } from "./lib/update";
 import "./index.css";
 
 function App() {
@@ -37,6 +40,7 @@ function App() {
   const [script, setScript] = useState<"hans" | "hant">("hans");
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [appVersion, setAppVersion] = useState("");
+  const [updateUrl, setUpdateUrl] = useState<string | null>(null);
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -117,10 +121,28 @@ function App() {
   }, [loadSide]);
 
   useEffect(() => {
-    void getVersion()
-      .then(setAppVersion)
-      .catch(() => setAppVersion(""));
+    let stop = false;
+    void (async () => {
+      let version = packagedVersion;
+      try {
+        version = await getVersion();
+      } catch {
+        /* Trình duyệt dev không có Tauri. */
+      }
+      if (stop) return;
+      setAppVersion(version);
+      const url = await checkForUpdate(version);
+      if (!stop && url) setUpdateUrl(url);
+    })();
+    return () => {
+      stop = true;
+    };
   }, []);
+
+  const openUpdate = useCallback(() => {
+    if (!updateUrl) return;
+    void openReleasePage(updateUrl);
+  }, [updateUrl]);
 
   useEffect(() => {
     if (!status) return;
@@ -604,7 +626,9 @@ function App() {
         <div className="side-foot">
           <span className="status-line"><i className="status-pip" /> Offline</span>
           <span>{info ? `${info.entryCount.toLocaleString("vi-VN")} mục` : "…"}</span>
-          {appVersion ? <span>Phiên bản {appVersion}</span> : null}
+          {appVersion ? (
+            <VersionLine version={appVersion} updateUrl={updateUrl} onUpdate={openUpdate} />
+          ) : null}
         </div>
       </nav>
 
@@ -665,6 +689,8 @@ function App() {
             script={script}
             info={info}
             appVersion={appVersion}
+            updateUrl={updateUrl}
+            onUpdate={openUpdate}
             recordingShortcut={recordingShortcut}
             captureShortcut={captureShortcut}
             onScript={(value) => void savePref("script", value)}

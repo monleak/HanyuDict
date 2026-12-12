@@ -1,6 +1,6 @@
 [package]
 name = "hanyudict"
-version = "0.1.5"
+version = "0.1.6"
 description = "Từ điển Trung–Việt offline cho Windows"
 authors = ["HanyuDict"]
 edition = "2021"

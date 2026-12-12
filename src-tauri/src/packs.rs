@@ -1,4 +1,4 @@
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
@@ -210,6 +210,174 @@ fn load_pack(path: &Path) -> Result<(PackMeta, Vec<PackEntry>), String> {
     }
 }
 
+struct KeptFavorite {
+    simplified: String,
+    pinyin_num: String,
+    saved_at: String,
+}
+
+struct KeptReview {
+    simplified: String,
+    pinyin_num: String,
+    ease: f64,
+    interval_days: i64,
+    reps: i64,
+    lapses: i64,
+    due_at: String,
+    last_reviewed_at: Option<String>,
+}
+
+struct KeptHistory {
+    id: i64,
+    simplified: String,
+    pinyin_num: String,
+}
+
+struct KeptLinks {
+    favorites: Vec<KeptFavorite>,
+    reviews: Vec<KeptReview>,
+    history: Vec<KeptHistory>,
+}
+
+fn sqlite_table(conn: &Connection, name: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(|e| e.to_string())
+}
+
+fn snapshot_pack_links(conn: &Connection, pack_id: &str) -> Result<KeptLinks, String> {
+    let mut kept = KeptLinks {
+        favorites: Vec::new(),
+        reviews: Vec::new(),
+        history: Vec::new(),
+    };
+    if sqlite_table(conn, "favorites")? {
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.simplified, IFNULL(e.pinyin_num, ''), f.saved_at
+                 FROM favorites f
+                 JOIN entries e ON e.id = f.entry_id
+                 WHERE e.pack_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![pack_id], |r| {
+                Ok(KeptFavorite {
+                    simplified: r.get(0)?,
+                    pinyin_num: r.get(1)?,
+                    saved_at: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        kept.favorites = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    }
+    if sqlite_table(conn, "reviews")? {
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.simplified, IFNULL(e.pinyin_num, ''),
+                        r.ease, r.interval_days, r.reps, r.lapses, r.due_at, r.last_reviewed_at
+                 FROM reviews r
+                 JOIN entries e ON e.id = r.entry_id
+                 WHERE e.pack_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![pack_id], |r| {
+                Ok(KeptReview {
+                    simplified: r.get(0)?,
+                    pinyin_num: r.get(1)?,
+                    ease: r.get(2)?,
+                    interval_days: r.get(3)?,
+                    reps: r.get(4)?,
+                    lapses: r.get(5)?,
+                    due_at: r.get(6)?,
+                    last_reviewed_at: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        kept.reviews = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    }
+    if sqlite_table(conn, "history")? {
+        let mut stmt = conn
+            .prepare(
+                "SELECT h.id, e.simplified, IFNULL(e.pinyin_num, '')
+                 FROM history h
+                 JOIN entries e ON e.id = h.entry_id
+                 WHERE e.pack_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![pack_id], |r| {
+                Ok(KeptHistory {
+                    id: r.get(0)?,
+                    simplified: r.get(1)?,
+                    pinyin_num: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        kept.history = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    }
+    Ok(kept)
+}
+
+fn find_headword(conn: &Connection, pack_id: &str, simplified: &str, pinyin_num: &str) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT e.id
+         FROM entries e
+         JOIN packs p ON p.id = e.pack_id
+         WHERE e.simplified = ?1 AND IFNULL(e.pinyin_num, '') = ?2
+         ORDER BY CASE WHEN e.pack_id = ?3 THEN 0 ELSE 1 END, p.priority DESC, e.id
+         LIMIT 1",
+        params![simplified, pinyin_num, pack_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn restore_pack_links(conn: &Connection, pack_id: &str, kept: &KeptLinks) -> Result<(), String> {
+    for fav in &kept.favorites {
+        let Some(id) = find_headword(conn, pack_id, &fav.simplified, &fav.pinyin_num)? else {
+            continue;
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO favorites (entry_id, saved_at) VALUES (?1, ?2)",
+            params![id, fav.saved_at],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for rev in &kept.reviews {
+        let Some(id) = find_headword(conn, pack_id, &rev.simplified, &rev.pinyin_num)? else {
+            continue;
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO reviews
+               (entry_id, ease, interval_days, reps, lapses, due_at, last_reviewed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                rev.ease,
+                rev.interval_days,
+                rev.reps,
+                rev.lapses,
+                rev.due_at,
+                rev.last_reviewed_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for row in &kept.history {
+        let id = find_headword(conn, pack_id, &row.simplified, &row.pinyin_num)?;
+        conn.execute("UPDATE history SET entry_id = ?1 WHERE id = ?2", params![id, row.id])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn import_pack(db: &mut Db, path: &Path) -> Result<ImportReport, String> {
     let (mut meta, entries) = load_pack(path)?;
     if meta.id.trim().is_empty() {
@@ -229,6 +397,7 @@ pub fn import_pack(db: &mut Db, path: &Path) -> Result<ImportReport, String> {
 
     db.begin_durable();
     let tx = db.conn.transaction().map_err(|e| e.to_string())?;
+    let kept = snapshot_pack_links(&tx, &meta.id)?;
     tx.execute(
         "DELETE FROM examples WHERE entry_id IN (SELECT id FROM entries WHERE pack_id = ?1)",
         params![meta.id],
@@ -327,6 +496,7 @@ pub fn import_pack(db: &mut Db, path: &Path) -> Result<ImportReport, String> {
         params![added, meta.id],
     )
     .map_err(|e| e.to_string())?;
+    restore_pack_links(&tx, &meta.id, &kept)?;
     tx.commit().map_err(|e| e.to_string())?;
     db.rebuild_fts()?;
     db.end_durable();
@@ -883,5 +1053,134 @@ mod tests {
             .unwrap();
         assert_eq!(senses, 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reimport_keeps_wordbook_and_review() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let path = std::env::temp_dir().join(format!("hydict-reimport-{stamp}.json"));
+        fs::write(
+            &path,
+            r#"{
+              "id": "goi-xuong",
+              "name": "Xưởng",
+              "entries": [
+                {"simplified": "急停", "pinyin": "jí tíng", "senses": ["dừng khẩn"]},
+                {"simplified": "气缸", "pinyin": "qì gāng", "senses": ["xi lanh"]}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let mut db = mem();
+        db.conn
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE history (
+                   id INTEGER PRIMARY KEY,
+                   query TEXT NOT NULL,
+                   entry_id INTEGER,
+                   looked_up_at TEXT NOT NULL
+                 );
+                 CREATE TABLE favorites (
+                   entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                   saved_at TEXT NOT NULL
+                 );
+                 CREATE TABLE reviews (
+                   entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                   ease REAL NOT NULL DEFAULT 2.5,
+                   interval_days INTEGER NOT NULL DEFAULT 0,
+                   reps INTEGER NOT NULL DEFAULT 0,
+                   lapses INTEGER NOT NULL DEFAULT 0,
+                   due_at TEXT NOT NULL,
+                   last_reviewed_at TEXT
+                 );",
+            )
+            .unwrap();
+        import_pack(&mut db, &path).unwrap();
+        let old_id: i64 = db
+            .conn
+            .query_row(
+                "SELECT id FROM entries WHERE simplified = '急停'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO favorites (entry_id, saved_at) VALUES (?1, '2020-01-02')",
+                [old_id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO reviews (entry_id, ease, interval_days, reps, lapses, due_at)
+                 VALUES (?1, 2.8, 4, 3, 1, '2030-05-01')",
+                [old_id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO history (query, entry_id, looked_up_at) VALUES ('急停', ?1, '2020-01-02')",
+                [old_id],
+            )
+            .unwrap();
+
+        fs::write(
+            &path,
+            r#"{
+              "id": "goi-xuong",
+              "name": "Xưởng",
+              "entries": [
+                {"simplified": "急停", "pinyin": "jí tíng", "senses": ["dừng khẩn cấp"]}
+              ]
+            }"#,
+        )
+        .unwrap();
+        import_pack(&mut db, &path).unwrap();
+
+        let saved: (i64, String) = db
+            .conn
+            .query_row(
+                "SELECT e.id, f.saved_at
+                 FROM favorites f JOIN entries e ON e.id = f.entry_id
+                 WHERE e.simplified = '急停'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved.1, "2020-01-02");
+        let due: String = db
+            .conn
+            .query_row(
+                "SELECT due_at FROM reviews WHERE entry_id = ?1",
+                [saved.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(due, "2030-05-01");
+        let linked: i64 = db
+            .conn
+            .query_row("SELECT entry_id FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(linked, saved.0);
+        let gone: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE simplified = '气缸'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gone, 0);
+        let favs: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(favs, 1);
+        let _ = fs::remove_file(&path);
     }
 }

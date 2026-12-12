@@ -1,11 +1,14 @@
 import type { AppInfo } from "../lib/types";
 import { api } from "../lib/api";
 import Icon from "./Icon";
+import VersionLine from "./VersionLine";
 
 type Props = {
   script: "hans" | "hant";
   info: AppInfo | null;
   appVersion: string;
+  updateUrl: string | null;
+  onUpdate: () => void;
   recordingShortcut: boolean;
   captureShortcut: string;
   onScript: (value: string) => void;
@@ -20,6 +23,8 @@ export default function SettingsScreen({
   script,
   info,
   appVersion,
+  updateUrl,
+  onUpdate,
   recordingShortcut,
   captureShortcut,
   onScript,
@@ -55,7 +60,7 @@ export default function SettingsScreen({
           Tắt
         </button>
       </div>
-      <p className="muted">Phiên bản {appVersion || "…"}</p>
+      <VersionLine version={appVersion} updateUrl={updateUrl} onUpdate={onUpdate} />
       <p className="muted">
         Lõi: {info?.coreName} (phiên bản {info?.coreVersion}). Cài bản app mới sẽ tự cập nhật lõi, giữ gói user / lịch sử
         / sổ từ / nghĩa đã sửa.

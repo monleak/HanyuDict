@@ -223,6 +223,146 @@ fn peek_core_version(path: &Path) -> Option<String> {
     meta_get(&conn, "core_version")
 }
 
+fn migration_bak(dest: &Path) -> PathBuf {
+    dest.with_extension("sqlite.bak")
+}
+
+fn migration_marker(dest: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.migrating", dest.to_string_lossy()))
+}
+
+fn old_table(conn: &Connection, name: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM old.sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(|e| format!("Không đọc được bản sao lưu: {e}"))
+}
+
+fn exec_step(conn: &Connection, label: &str, sql: &str) -> Result<(), String> {
+    conn.execute_batch(sql)
+        .map_err(|e| format!("Không khôi phục {label}: {e}"))
+}
+
+fn copy_user_tables(conn: &Connection) -> Result<(), String> {
+    if old_table(conn, "settings")? {
+        exec_step(
+            conn,
+            "cài đặt",
+            "INSERT OR REPLACE INTO settings(key, value) SELECT key, value FROM old.settings",
+        )?;
+    }
+    if old_table(conn, "history")? && old_table(conn, "entries")? {
+        exec_step(
+            conn,
+            "lịch sử",
+            "INSERT INTO history (query, entry_id, looked_up_at)
+             SELECT h.query,
+                    (
+                      SELECT e2.id
+                      FROM entries e2
+                      JOIN packs p2 ON p2.id = e2.pack_id
+                      JOIN old.entries be ON be.id = h.entry_id
+                      WHERE e2.simplified = be.simplified
+                        AND IFNULL(e2.pinyin_num, '') = IFNULL(be.pinyin_num, '')
+                      ORDER BY p2.priority DESC, e2.id
+                      LIMIT 1
+                    ),
+                    h.looked_up_at
+             FROM old.history h",
+        )?;
+    }
+    if old_table(conn, "packs")? && old_table(conn, "entries")? {
+        exec_step(
+            conn,
+            "gói người dùng",
+            "INSERT OR REPLACE INTO packs (id, name, version, priority, enabled, imported_at, file_path, entry_count)
+             SELECT id, name, version, priority, enabled, imported_at, file_path, entry_count
+             FROM old.packs WHERE id NOT IN ('core', 'en-vi', 'zh-auto')",
+        )?;
+        exec_step(
+            conn,
+            "mục từ người dùng",
+            "INSERT INTO entries (simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id)
+             SELECT simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id
+             FROM old.entries WHERE pack_id NOT IN ('core', 'en-vi', 'zh-auto')",
+        )?;
+    }
+    if old_table(conn, "senses")? && old_table(conn, "entries")? {
+        exec_step(
+            conn,
+            "nghĩa",
+            "INSERT INTO senses (entry_id, gloss_vi, source, ord)
+             SELECT e.id, s.gloss_vi, s.source, s.ord
+             FROM old.senses s
+             JOIN old.entries be ON be.id = s.entry_id AND be.pack_id NOT IN ('core', 'en-vi', 'zh-auto')
+             JOIN entries e ON e.pack_id = be.pack_id AND e.simplified = be.simplified
+               AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'')",
+        )?;
+    }
+    if old_table(conn, "examples")? && old_table(conn, "entries")? {
+        exec_step(
+            conn,
+            "ví dụ",
+            "INSERT INTO examples (entry_id, zh, vi, source)
+             SELECT e.id, x.zh, x.vi, x.source
+             FROM old.examples x
+             JOIN old.entries be ON be.id = x.entry_id AND be.pack_id NOT IN ('core', 'en-vi', 'zh-auto')
+             JOIN entries e ON e.pack_id = be.pack_id AND e.simplified = be.simplified
+               AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'')",
+        )?;
+    }
+    if old_table(conn, "favorites")? && old_table(conn, "entries")? {
+        exec_step(
+            conn,
+            "sổ từ",
+            "INSERT OR IGNORE INTO favorites (entry_id, saved_at)
+             SELECT picked.id, f.saved_at
+             FROM old.favorites f
+             JOIN old.entries be ON be.id = f.entry_id
+             JOIN entries picked ON picked.id = (
+               SELECT e2.id FROM entries e2
+               JOIN packs p2 ON p2.id = e2.pack_id
+               WHERE e2.simplified = be.simplified
+                 AND IFNULL(e2.pinyin_num,'') = IFNULL(be.pinyin_num,'')
+               ORDER BY p2.priority DESC, e2.id
+               LIMIT 1
+             )",
+        )?;
+    }
+    if old_table(conn, "reviews")? && old_table(conn, "entries")? {
+        exec_step(
+            conn,
+            "lịch ôn",
+            "INSERT OR REPLACE INTO reviews (entry_id, ease, interval_days, reps, lapses, due_at, last_reviewed_at)
+             SELECT picked.id, r.ease, r.interval_days, r.reps, r.lapses, r.due_at, r.last_reviewed_at
+             FROM old.reviews r
+             JOIN old.entries be ON be.id = r.entry_id
+             JOIN entries picked ON picked.id = (
+               SELECT e2.id FROM entries e2
+               JOIN packs p2 ON p2.id = e2.pack_id
+               WHERE e2.simplified = be.simplified
+                 AND IFNULL(e2.pinyin_num,'') = IFNULL(be.pinyin_num,'')
+               ORDER BY p2.priority DESC, e2.id
+               LIMIT 1
+             )",
+        )?;
+    }
+    conn.execute_batch(GLOSS_OVERRIDE_DDL)
+        .map_err(|e| format!("Không tạo được bảng nghĩa đã sửa: {e}"))?;
+    if old_table(conn, "gloss_overrides")? {
+        exec_step(
+            conn,
+            "nghĩa đã sửa",
+            "INSERT OR REPLACE INTO gloss_overrides (simplified, pinyin_num, ord, gloss_vi, updated_at)
+             SELECT simplified, pinyin_num, ord, gloss_vi, updated_at FROM old.gloss_overrides",
+        )?;
+    }
+    Ok(())
+}
+
 fn restore_user_data(conn: &Connection, old: &Path) -> Result<(), String> {
     if !old.exists() {
         return Ok(());
@@ -232,121 +372,101 @@ fn restore_user_data(conn: &Connection, old: &Path) -> Result<(), String> {
         "ATTACH DATABASE ?1 AS old",
         params![old.to_string_lossy().as_ref()],
     )
-    .map_err(|e| format!("ATTACH old: {e}"))?;
-    let _ = conn.execute_batch(
-        "INSERT OR REPLACE INTO settings(key, value) SELECT key, value FROM old.settings;
-         INSERT INTO history (query, entry_id, looked_up_at)
-           SELECT h.query,
-                  (
-                    SELECT e2.id
-                    FROM entries e2
-                    JOIN packs p2 ON p2.id = e2.pack_id
-                    JOIN old.entries be ON be.id = h.entry_id
-                    WHERE e2.simplified = be.simplified
-                      AND IFNULL(e2.pinyin_num, '') = IFNULL(be.pinyin_num, '')
-                    ORDER BY p2.priority DESC, e2.id
-                    LIMIT 1
-                  ),
-                  h.looked_up_at
-           FROM old.history h;
-         INSERT OR REPLACE INTO packs (id, name, version, priority, enabled, imported_at, file_path, entry_count)
-           SELECT id, name, version, priority, enabled, imported_at, file_path, entry_count
-           FROM old.packs WHERE id NOT IN ('core', 'en-vi', 'zh-auto');
-         INSERT INTO entries (simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id)
-           SELECT simplified, traditional, pinyin, pinyin_num, pinyin_norm, hsk, radical, pack_id
-           FROM old.entries WHERE pack_id NOT IN ('core', 'en-vi', 'zh-auto');
-         INSERT INTO senses (entry_id, gloss_vi, source, ord)
-           SELECT e.id, s.gloss_vi, s.source, s.ord
-           FROM old.senses s
-           JOIN old.entries be ON be.id = s.entry_id AND be.pack_id NOT IN ('core', 'en-vi', 'zh-auto')
-           JOIN entries e ON e.pack_id = be.pack_id AND e.simplified = be.simplified
-             AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');
-         INSERT INTO examples (entry_id, zh, vi, source)
-           SELECT e.id, x.zh, x.vi, x.source
-           FROM old.examples x
-           JOIN old.entries be ON be.id = x.entry_id AND be.pack_id NOT IN ('core', 'en-vi', 'zh-auto')
-           JOIN entries e ON e.pack_id = be.pack_id AND e.simplified = be.simplified
-             AND IFNULL(e.pinyin_num,'') = IFNULL(be.pinyin_num,'');
-         INSERT OR IGNORE INTO favorites (entry_id, saved_at)
-           SELECT picked.id, f.saved_at
-           FROM old.favorites f
-           JOIN old.entries be ON be.id = f.entry_id
-           JOIN entries picked ON picked.id = (
-             SELECT e2.id FROM entries e2
-             JOIN packs p2 ON p2.id = e2.pack_id
-             WHERE e2.simplified = be.simplified
-               AND IFNULL(e2.pinyin_num,'') = IFNULL(be.pinyin_num,'')
-             ORDER BY p2.priority DESC, e2.id
-             LIMIT 1
-           );
-         INSERT OR REPLACE INTO reviews (entry_id, ease, interval_days, reps, lapses, due_at, last_reviewed_at)
-           SELECT picked.id, r.ease, r.interval_days, r.reps, r.lapses, r.due_at, r.last_reviewed_at
-           FROM old.reviews r
-           JOIN old.entries be ON be.id = r.entry_id
-           JOIN entries picked ON picked.id = (
-             SELECT e2.id FROM entries e2
-             JOIN packs p2 ON p2.id = e2.pack_id
-             WHERE e2.simplified = be.simplified
-               AND IFNULL(e2.pinyin_num,'') = IFNULL(be.pinyin_num,'')
-             ORDER BY p2.priority DESC, e2.id
-             LIMIT 1
-           );",
-    );
-    let _ = conn.execute_batch(GLOSS_OVERRIDE_DDL);
-    let has_overrides: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM old.sqlite_master WHERE type = 'table' AND name = 'gloss_overrides'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if has_overrides > 0 {
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO gloss_overrides (simplified, pinyin_num, ord, gloss_vi, updated_at)
-             SELECT simplified, pinyin_num, ord, gloss_vi, updated_at FROM old.gloss_overrides",
-            [],
-        );
-    }
+    .map_err(|e| format!("Không mở được bản sao lưu: {e}"))?;
+    conn.execute_batch("BEGIN")
+        .map_err(|e| format!("Không bắt đầu khôi phục: {e}"))?;
+    let copied = copy_user_tables(conn);
+    let finished = match copied {
+        Ok(()) => conn
+            .execute_batch("COMMIT")
+            .map_err(|e| format!("Không ghi được dữ liệu người dùng: {e}")),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    };
     let _ = conn.execute("DETACH DATABASE old", []);
+    finished
+}
+
+fn rollback_migration(dest: &Path, bak: &Path) -> Result<(), String> {
+    remove_sidecars(dest);
+    if bak.exists() {
+        fs::copy(bak, dest).map_err(|e| format!("Không khôi phục được bản sao lưu: {e}"))?;
+        remove_sidecars(dest);
+    }
+    Ok(())
+}
+
+/// A previous core swap died mid-way. Put the pre-swap database back.
+fn recover_interrupted_migration(dest: &Path) -> Result<(), String> {
+    let marker = migration_marker(dest);
+    if !marker.exists() {
+        return Ok(());
+    }
+    let bak = migration_bak(dest);
+    if bak.exists() {
+        rollback_migration(dest, &bak)?;
+    }
+    let _ = fs::remove_file(&marker);
     Ok(())
 }
 
 fn replace_with_bundled(dest: &Path, bundled: &Path) -> Result<(), String> {
     checkpoint_file(dest)?;
-    let bak = dest.with_extension("sqlite.bak");
+    let bak = migration_bak(dest);
     if dest.exists() {
         fs::copy(dest, &bak).map_err(|e| format!("Không sao lưu DB cũ: {e}"))?;
     }
-    // Sidecars belong to the old file. Drop them before the new core lands,
-    // otherwise SQLite replays the old WAL onto the replacement and corrupts it.
-    remove_sidecars(dest);
-    fs::copy(bundled, dest).map_err(|e| format!("Không copy được từ điển lõi: {e}"))?;
-    let conn = Connection::open(dest).map_err(|e| e.to_string())?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
-    conn.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;",
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = restore_user_data(&conn, &bak);
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .map_err(|e| e.to_string())?;
-    let user_packs: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM entries WHERE pack_id NOT IN ('core', 'en-vi', 'zh-auto')",
-            [],
-            |r| r.get(0),
+    let marker = migration_marker(dest);
+    fs::write(&marker, b"1").map_err(|e| format!("Không đánh dấu lần cập nhật lõi: {e}"))?;
+
+    let migrated = (|| -> Result<(), String> {
+        // Sidecars belong to the old file. Drop them before the new core lands,
+        // otherwise SQLite replays the old WAL onto the replacement and corrupts it.
+        remove_sidecars(dest);
+        fs::copy(bundled, dest).map_err(|e| format!("Không copy được từ điển lõi: {e}"))?;
+        let conn = Connection::open(dest).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;",
         )
-        .unwrap_or(0);
-    if user_packs > 0 {
-        let db = Db { conn };
-        db.rebuild_user_fts()?;
-        db.end_durable();
-    } else {
-        let _ = conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE);");
+        .map_err(|e| e.to_string())?;
+        restore_user_data(&conn, &bak)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(|e| e.to_string())?;
+        let user_packs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE pack_id NOT IN ('core', 'en-vi', 'zh-auto')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if user_packs > 0 {
+            let db = Db { conn };
+            db.rebuild_user_fts()?;
+            db.conn
+                .execute_batch("PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| format!("Không ghi được dữ liệu người dùng xuống đĩa: {e}"))?;
+        } else {
+            conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA wal_checkpoint(TRUNCATE);")
+                .map_err(|e| format!("Không ghi được dữ liệu người dùng xuống đĩa: {e}"))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = migrated {
+        let rollback = rollback_migration(dest, &bak);
+        let _ = fs::remove_file(&marker);
+        if let Err(rollback) = rollback {
+            return Err(format!("{e} {rollback}"));
+        }
+        return Err(e);
     }
+    let _ = fs::remove_file(&marker);
     let _ = fs::remove_file(&bak);
     Ok(())
 }
@@ -359,6 +479,7 @@ pub fn open_db(app: &AppHandle) -> Result<Db, String> {
     let dest = data_dir.join("hanyudict.sqlite");
     let src = resource_core(app)?;
     let bundled_ver = peek_core_version(&src).unwrap_or_else(|| "0".into());
+    recover_interrupted_migration(&dest)?;
 
     if !dest.exists() {
         fs::copy(&src, &dest).map_err(|e| format!("Không copy được từ điển lõi: {e}"))?;
@@ -2720,5 +2841,199 @@ mod wordbook_persist {
         assert_eq!(all[0].simplified, "你好");
         drop(db);
         cleanup(&path);
+    }
+}
+
+#[cfg(test)]
+mod core_swap {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const NEW_SCHEMA: &str = "
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE history (
+          id INTEGER PRIMARY KEY,
+          query TEXT NOT NULL,
+          entry_id INTEGER,
+          looked_up_at TEXT NOT NULL
+        );
+        CREATE TABLE packs (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          version INTEGER NOT NULL DEFAULT 1,
+          priority INTEGER NOT NULL DEFAULT 0,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          imported_at TEXT,
+          file_path TEXT,
+          entry_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE entries (
+          id INTEGER PRIMARY KEY,
+          simplified TEXT NOT NULL,
+          traditional TEXT,
+          pinyin TEXT,
+          pinyin_num TEXT,
+          pinyin_norm TEXT,
+          hsk INTEGER,
+          radical TEXT,
+          pack_id TEXT NOT NULL
+        );
+        CREATE TABLE senses (
+          id INTEGER PRIMARY KEY,
+          entry_id INTEGER NOT NULL,
+          gloss_vi TEXT NOT NULL,
+          source TEXT,
+          ord INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE examples (
+          id INTEGER PRIMARY KEY,
+          entry_id INTEGER NOT NULL,
+          zh TEXT,
+          vi TEXT,
+          source TEXT
+        );
+        CREATE TABLE favorites (
+          entry_id INTEGER PRIMARY KEY,
+          saved_at TEXT NOT NULL
+        );
+        CREATE TABLE reviews (
+          entry_id INTEGER PRIMARY KEY,
+          ease REAL NOT NULL DEFAULT 2.5,
+          interval_days INTEGER NOT NULL DEFAULT 0,
+          reps INTEGER NOT NULL DEFAULT 0,
+          lapses INTEGER NOT NULL DEFAULT 0,
+          due_at TEXT NOT NULL,
+          last_reviewed_at TEXT
+        );
+        CREATE VIRTUAL TABLE fts_entries USING fts5(
+          simplified, traditional, pinyin_norm, pinyin_num, gloss_vi, entry_id UNINDEXED
+        );
+    ";
+
+    fn scratch(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("hanyudict-{name}-{stamp}.sqlite"))
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = fs::remove_file(path);
+        remove_sidecars(path);
+        let _ = fs::remove_file(migration_bak(path));
+        let _ = fs::remove_file(migration_marker(path));
+    }
+
+    #[test]
+    fn core_swap_keeps_wordbook_and_drops_backup() {
+        let dest = scratch("swap-ok");
+        let bundled = scratch("swap-new");
+        let old = Connection::open(&dest).unwrap();
+        old.execute_batch(NEW_SCHEMA).unwrap();
+        old.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('core_version', '1');
+             INSERT INTO packs (id, name, priority, enabled) VALUES ('core', 'Lõi', 0, 1);
+             INSERT INTO packs (id, name, priority, enabled) VALUES ('xuong', 'Xưởng', 100, 1);
+             INSERT INTO entries (simplified, pinyin, pinyin_num, pack_id)
+               VALUES ('急停', 'jí tíng', 'jí tíng', 'xuong');
+             INSERT INTO senses (entry_id, gloss_vi, ord) VALUES (1, 'dừng khẩn', 0);
+             INSERT INTO favorites (entry_id, saved_at) VALUES (1, '2020-01-02');
+             INSERT INTO reviews (entry_id, ease, interval_days, reps, lapses, due_at)
+               VALUES (1, 2.8, 4, 3, 1, '2030-05-01');",
+        )
+        .unwrap();
+        drop(old);
+
+        let new = Connection::open(&bundled).unwrap();
+        new.execute_batch(NEW_SCHEMA).unwrap();
+        new.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('core_version', '2');
+             INSERT INTO packs (id, name, priority, enabled) VALUES ('core', 'Lõi', 0, 1);
+             INSERT INTO entries (simplified, pinyin, pinyin_num, pack_id)
+               VALUES ('你好', 'nǐ hǎo', 'ni3 hao3', 'core');",
+        )
+        .unwrap();
+        drop(new);
+
+        replace_with_bundled(&dest, &bundled).unwrap();
+        assert!(!migration_bak(&dest).exists());
+        assert!(!migration_marker(&dest).exists());
+        let conn = Connection::open(&dest).unwrap();
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'core_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "2");
+        let saved: String = conn
+            .query_row(
+                "SELECT f.saved_at FROM favorites f
+                 JOIN entries e ON e.id = f.entry_id
+                 WHERE e.simplified = '急停'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, "2020-01-02");
+        let due: String = conn
+            .query_row(
+                "SELECT r.due_at FROM reviews r
+                 JOIN entries e ON e.id = r.entry_id
+                 WHERE e.simplified = '急停'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(due, "2030-05-01");
+        drop(conn);
+        cleanup(&dest);
+        cleanup(&bundled);
+    }
+
+    #[test]
+    fn failed_core_swap_restores_the_old_database() {
+        let dest = scratch("swap-bad");
+        let bundled = scratch("swap-bad-new");
+        let old = Connection::open(&dest).unwrap();
+        old.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE settings (key TEXT PRIMARY KEY);
+             INSERT INTO meta (key, value) VALUES ('core_version', '1');
+             INSERT INTO meta (key, value) VALUES ('token', 'old-db');
+             INSERT INTO settings (key) VALUES ('script');",
+        )
+        .unwrap();
+        drop(old);
+
+        let new = Connection::open(&bundled).unwrap();
+        new.execute_batch(NEW_SCHEMA).unwrap();
+        new.execute_batch(
+            "INSERT INTO meta (key, value) VALUES ('core_version', '2');
+             INSERT INTO meta (key, value) VALUES ('token', 'new-db');
+             INSERT INTO packs (id, name, priority, enabled) VALUES ('core', 'Lõi', 0, 1);",
+        )
+        .unwrap();
+        drop(new);
+
+        let err = replace_with_bundled(&dest, &bundled).unwrap_err();
+        assert!(err.contains("cài đặt"), "{err}");
+        assert!(migration_bak(&dest).exists());
+        assert!(!migration_marker(&dest).exists());
+        let conn = Connection::open(&dest).unwrap();
+        let token: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'token'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(token, "old-db");
+        drop(conn);
+        cleanup(&dest);
+        cleanup(&bundled);
     }
 }
